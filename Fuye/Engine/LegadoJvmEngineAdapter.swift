@@ -1,36 +1,195 @@
 import Foundation
 
-/// JVM 引擎适配层（占位实现）。
+/// JVM 引擎适配层：把 SourceEngine 动作映射到 LegadoCoreEngine 的
+/// 动作协议（book.search / book.explore / book.info / book.toc /
+/// book.content / source.login），与 Flutter 基线 Dart 侧
+/// LegadoPlatformEngine 的 payload/结果字段保持一致。
 ///
-/// 接入点：
-/// 1. 把 CI 编好的 `LegadoCoreEngine.xcframework` 放到 `Frameworks/` 并在 project.yml 里链接；
-/// 2. 在此文件里用该 framework 暴露的 C/ObjC 接口实现下面的动作映射：
-///    book.search / book.explore / book.info / book.toc / book.content / book.comments / source.login；
-/// 3. 动作入参为书源原始 JSON + 关键词/URL，出参为 JSON，解码为 Models 里的结构。
+/// 未链接 LegadoCoreEngine.xcframework 时 LegadoRuntime.execute 抛
+/// EngineError.unavailable，UI 如实提示，不假装可用、不造假数据。
 ///
-/// 注意：引擎核心为 GPL-3.0，接入后分发需履行对应源码义务（见 README）。
+/// 引擎核心为 GPL-3.0，接入后分发需履行对应源码义务
+/// （见仓库 native/legado_engine/README.md 与根 LICENSE）。
 final class LegadoJvmEngineAdapter: SourceEngine {
     static let shared = LegadoJvmEngineAdapter()
 
-    /// xcframework 是否已链接进包。接入后改为真实探活。
-    var isAvailable: Bool { false }
+    private let runtime = LegadoRuntime.shared
 
-    private func unavailable() -> EngineError {
-        .unavailable("JVM 书源引擎尚未接入本包（xcframework 待 CI 构建后链接）")
+    /// xcframework 是否已链接进包（真探活见 LegadoRuntime.probe）。
+    var isAvailable: Bool { runtime.isEngineLinked }
+
+    // MARK: 字段小工具（容错：引擎 JSON 缺字段不整批失败）
+
+    private func str(_ dict: [String: Any], _ keys: String...) -> String? {
+        for key in keys {
+            if let value = dict[key] as? String, !value.isEmpty { return value }
+            if let value = dict[key] as? NSNumber { return value.stringValue }
+        }
+        return nil
     }
 
-    func search(source: BookSource, keyword: String, page: Int) async throws -> [Book] { throw unavailable() }
-    func discoverCategories(source: BookSource) async throws -> [DiscoverCategory] { throw unavailable() }
-    func discoverBooks(source: BookSource, category: DiscoverCategory, page: Int) async throws -> [Book] { throw unavailable() }
-    func bookInfo(source: BookSource, book: Book) async throws -> Book { throw unavailable() }
-    func toc(source: BookSource, book: Book) async throws -> [Chapter] { throw unavailable() }
-    func content(source: BookSource, book: Book, chapter: Chapter) async throws -> String { throw unavailable() }
+    private func list(_ dict: [String: Any], _ key: String) -> [[String: Any]] {
+        (dict[key] as? [Any])?.compactMap { $0 as? [String: Any] } ?? []
+    }
 
-    /// 评论占位：引擎未接入时返回空（不抛 unavailable），阅读页整块不显示段评/本章说，
-    /// 不模拟数据、不挡正文。接入 xcframework 后在此映射 book.comments：
-    /// 入参书源 JSON + 书/章 URL，出参 JSON 解码为 ChapterComments；
-    /// 段落序号须按正文切分契约对齐（见 ParagraphComments），解析失败同样返回空。
-    func chapterComments(source: BookSource, book: Book, chapter: Chapter) async throws -> ChapterComments {
+    /// 书源原始 JSON（导入时保存的 rawJSON）；为空时用最小字段兜底，
+    /// 引擎多半会如实报错，不在此编造规则。
+    private func sourceJson(_ source: BookSource) -> String {
+        if !source.rawJSON.isEmpty { return source.rawJSON }
+        return MoyueJSON.stringify([
+            "bookSourceName": source.bookSourceName,
+            "bookSourceUrl": source.bookSourceUrl,
+            "bookSourceType": source.bookSourceType,
+        ]) ?? "{}"
+    }
+
+    private func bookJson(source: BookSource, book: Book) -> String {
+        MoyueJSON.stringify([
+            "bookUrl": book.bookUrl,
+            "tocUrl": book.bookUrl,
+            "name": book.title,
+            "author": book.author,
+            "origin": source.bookSourceUrl,
+            "originName": source.bookSourceName,
+        ]) ?? "{}"
+    }
+
+    private func mapBook(_ raw: [String: Any], source: BookSource) -> Book? {
+        guard let bookUrl = str(raw, "bookUrl"),
+              let title = str(raw, "name", "bookName") else { return nil }
+        return Book(
+            title: title,
+            author: str(raw, "author") ?? "",
+            coverUrl: str(raw, "coverUrl"),
+            intro: str(raw, "intro") ?? "",
+            bookUrl: bookUrl,
+            sourceUrl: source.bookSourceUrl,
+            sourceName: source.bookSourceName,
+            latestChapter: str(raw, "latestChapterTitle", "lastChapter", "latestChapter"),
+            updateTime: str(raw, "updateTime", "lastUpdateTime"),
+            kind: str(raw, "kind"),
+            wordCount: str(raw, "wordCount"),
+            mediaType: source.mediaType)
+    }
+
+    // MARK: SourceEngine
+
+    func search(source: BookSource, keyword: String, page: Int) async throws -> [Book] {
+        let result = try await runtime.execute(
+            action: "book.search",
+            payload: ["sourceJson": sourceJson(source), "key": keyword, "page": page])
+        return list(result, "books").compactMap { mapBook($0, source: source) }
+    }
+
+    func discoverCategories(source: BookSource) async throws -> [DiscoverCategory] {
+        let result = try await runtime.execute(
+            action: "book.explore",
+            payload: ["mode": "kinds", "sourceJson": sourceJson(source)])
+        return list(result, "kinds").compactMap { raw in
+            guard let name = str(raw, "title", "name") else { return nil }
+            return DiscoverCategory(name: name, url: str(raw, "url") ?? "")
+        }
+    }
+
+    func discoverBooks(
+        source: BookSource, category: DiscoverCategory, page: Int
+    ) async throws -> [Book] {
+        let result = try await runtime.execute(
+            action: "book.explore",
+            payload: [
+                "mode": "books",
+                "sourceJson": sourceJson(source),
+                "url": category.url,
+                "page": page,
+            ])
+        return list(result, "books").compactMap { mapBook($0, source: source) }
+    }
+
+    func bookInfo(source: BookSource, book: Book) async throws -> Book {
+        let result = try await runtime.execute(
+            action: "book.info",
+            payload: [
+                "sourceJson": sourceJson(source),
+                "bookJson": bookJson(source: source, book: book),
+                "canReName": true,
+            ])
+        guard let raw = result["book"] as? [String: Any],
+              var info = mapBook(raw, source: source) else {
+            throw EngineError.failed("Legado 没有返回书籍详情")
+        }
+        // 详情空封面不冲掉列表封面（Flutter 版真机教训）。
+        if info.coverUrl == nil { info.coverUrl = book.coverUrl }
+        if info.intro.isEmpty { info.intro = book.intro }
+        if info.author.isEmpty { info.author = book.author }
+        return info
+    }
+
+    func toc(source: BookSource, book: Book) async throws -> [Chapter] {
+        let result = try await runtime.execute(
+            action: "book.toc",
+            payload: [
+                "sourceJson": sourceJson(source),
+                "bookJson": bookJson(source: source, book: book),
+            ])
+        return list(result, "chapters").enumerated().compactMap { index, raw in
+            guard let url = str(raw, "url") else { return nil }
+            return Chapter(title: str(raw, "title") ?? "", url: url, index: index)
+        }
+    }
+
+    func content(source: BookSource, book: Book, chapter: Chapter) async throws -> String {
+        let chapterJson = MoyueJSON.stringify([
+            "url": chapter.url,
+            "title": chapter.title,
+            "bookUrl": book.bookUrl,
+            "baseUrl": book.bookUrl,
+            "index": chapter.index,
+        ]) ?? "{}"
+        let result = try await runtime.execute(
+            action: "book.content",
+            payload: [
+                "sourceJson": sourceJson(source),
+                "bookJson": bookJson(source: source, book: book),
+                "chapterJson": chapterJson,
+            ])
+        let content = str(result, "content") ?? ""
+        if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw EngineError.failed("Legado 没有返回正文")
+        }
+        return content
+    }
+
+    /// 评论：引擎有 book.reviews 动作，但其 payload/结果结构尚未核实
+    /// （Flutter 版段评走 Dart 侧解析，未走 JVM）。核实前返回空，
+    /// 阅读页整块不显示段评/本章说，不模拟数据、不挡正文。
+    /// TODO：核对 WebBookService.handleReviews 的入参出参后在此映射，
+    /// 段落序号须按正文切分契约对齐（见 ParagraphComments）。
+    func chapterComments(
+        source: BookSource, book: Book, chapter: Chapter
+    ) async throws -> ChapterComments {
         .empty
+    }
+
+    // MARK: 书源登录（source.login，与 Dart 侧一致）
+
+    /// 登录表单行（引擎返回的 rows 原样透传给 UI 渲染）。
+    func loginRows(source: BookSource) async throws -> [[String: Any]] {
+        let result = try await runtime.execute(
+            action: "source.login",
+            payload: ["mode": "init", "sourceJson": sourceJson(source)])
+        return list(result, "rows")
+    }
+
+    func loginAction(
+        source: BookSource, action: String, values: [String: String]
+    ) async throws {
+        _ = try await runtime.execute(
+            action: "source.login",
+            payload: [
+                "mode": "action",
+                "sourceJson": sourceJson(source),
+                "action": action,
+                "formDataJson": MoyueJSON.stringify(values) ?? "{}",
+            ])
     }
 }

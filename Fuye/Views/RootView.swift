@@ -37,8 +37,11 @@ struct GlassTabBar: View {
     @Binding var collapsed: Bool
     var onSearch: () -> Void = {}
     @Namespace private var ns
+    /// 按住拖动时的液态透镜放大（松开恢复）；只影响视觉缩放，不改布局/命中。
+    @GestureState private var pressing = false
 
     var body: some View {
+        glassContainer {
         HStack(spacing: 10) {
             HStack(spacing: 0) {
                 ForEach(Tab.allCases, id: \.self) { item in
@@ -57,11 +60,9 @@ struct GlassTabBar: View {
                             .foregroundStyle(item == tab ? .white : Yueli.secondary)
                             .frame(width: collapsed ? 56 : 68, height: 52)
                             .background {
-                                if item == tab {
-                                    Capsule().fill(Yueli.accent)
-                                        .matchedGeometryEffect(id: "indicator", in: ns)
-                                }
+                                if item == tab { indicator }
                             }
+                            .scaleEffect(pressing && item == tab ? 1.12 : 1)
                         }
                         .buttonStyle(.plain)
                     }
@@ -71,6 +72,7 @@ struct GlassTabBar: View {
             .yueliGlass(.capsule, interactive: true)
             .gesture(
                 DragGesture(minimumDistance: 24)
+                    .updating($pressing) { _, state, _ in state = true }
                     .onEnded { value in
                         // 左右拖动切换页签（液态透镜放大在阶段 2 用 magnification 细化）
                         let step = value.translation.width > 0 ? 1 : -1
@@ -91,5 +93,40 @@ struct GlassTabBar: View {
             }
             .buttonStyle(.plain)
         }
+        }
+    }
+
+    /// iOS 26：GlassEffectContainer 让胶囊与搜索钮的液态玻璃互相融合/形变；
+    /// 16–25：原样（各自毛玻璃模拟）。定版行为不变：搜索钮不随收拢移动/缩放。
+    @ViewBuilder
+    private func glassContainer<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 10) { content() }
+        } else {
+            content()
+        }
+        #else
+        content()
+        #endif
+    }
+
+    /// 选中指示器：iOS 26 用 tint 液态玻璃（折射+高光），16–25 实心强调色。
+    @ViewBuilder
+    private var indicator: some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            Capsule()
+                .fill(.clear)
+                .glassEffect(.regular.tint(Yueli.accent).interactive(), in: Capsule())
+                .matchedGeometryEffect(id: "indicator", in: ns)
+        } else {
+            Capsule().fill(Yueli.accent)
+                .matchedGeometryEffect(id: "indicator", in: ns)
+        }
+        #else
+        Capsule().fill(Yueli.accent)
+            .matchedGeometryEffect(id: "indicator", in: ns)
+        #endif
     }
 }
