@@ -32,11 +32,11 @@ discoverLayout = DiscoverLayout(rawValue: Persistence.load(String.self, name: "d
 }
 
 var currentSource: BookSource? {
-sources.first { $0.bookSourceUrl == currentSourceUrl}?? sources.first(where: \.enabled)
+sources.first { $0.bookSourceUrl == currentSourceUrl} ?? sources.first(where: \.enabled)
 }
 
 func source(for book: Book) -> BookSource? {
-sources.first { $0.bookSourceUrl == book.sourceUrl}?? currentSource
+sources.first { $0.bookSourceUrl == book.sourceUrl} ?? currentSource
 }
 
 // MARK: - 藏书 / 接着读
@@ -62,7 +62,7 @@ shelf.insert(ShelfEntry(book: book, progress: progress), at: 0)
 }
 
 var continueReading: ShelfEntry? {
-shelf.filter { $0.progress!= nil}
+shelf.filter { $0.progress != nil}
 .max { ($0.progress?.lastReadAt??.distantPast) < ($1.progress?.lastReadAt??.distantPast)}
 }
 
@@ -82,12 +82,12 @@ return items.compactMap { item in
 guard let name = item["bookSourceName"] as? String,
 let url = item["bookSourceUrl"] as? String,!url.isEmpty else { return nil}
 let raw = (try? JSONSerialization.data(withJSONObject: item))
-.flatMap { String(data: $0, encoding:.utf8)}?? ""
+.flatMap { String(data: $0, encoding:.utf8)} ?? ""
 return BookSource(
 bookSourceName: name,
 bookSourceUrl: url,
-bookSourceType: (item["bookSourceType"] as? NSNumber)?.intValue?? 0,
-enabled: (item["enabled"] as? NSNumber)?.boolValue?? true,
+bookSourceType: (item["bookSourceType"] as? NSNumber)?.intValue ?? 0,
+enabled: (item["enabled"] as? NSNumber)?.boolValue ?? true,
 rawJSON: raw)
 }
 }
@@ -316,7 +316,7 @@ continuation.onTermination = { _ in task.cancel()}
 }
 
 private static func normalize(_ s: String) -> String {
-s.lowercased().filter {!$0.isWhitespace &&!"《》〈〉[]()（）·・-—_".contains($0)}
+s.lowercased().filter {!$0.isWhitespace && !"《》〈〉[]()（）·・-—_".contains($0)}
 }
 
 private static func merge(groups: [SearchGroup], books: [Book], keyword: String) -> [SearchGroup] {
@@ -324,7 +324,7 @@ var groups = groups
 for book in books {
 let key = normalize(book.title) + "|" + normalize(book.author)
 if let i = groups.firstIndex(where: { normalize($0.title) + "|" + normalize($0.author) == key}) {
-if!groups[i].books.contains(where: { $0.sourceUrl == book.sourceUrl}) {
+if !groups[i].books.contains(where: { $0.sourceUrl == book.sourceUrl}) {
 groups[i].books.append(book)
 }
 } else {
@@ -334,9 +334,9 @@ groups.append(SearchGroup(title: book.title, author: book.author, books: [book])
 let kw = normalize(keyword)
 return groups.sorted { a, b in
 let aExact = normalize(a.title) == kw, bExact = normalize(b.title) == kw
-if aExact!= bExact { return aExact}
+if aExact != bExact { return aExact}
 let aPrefix = normalize(a.title).hasPrefix(kw), bPrefix = normalize(b.title).hasPrefix(kw)
-if aPrefix!= bPrefix { return aPrefix}
+if aPrefix != bPrefix { return aPrefix}
 return a.books.count > b.books.count
 }
 }
