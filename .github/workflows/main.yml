@@ -1,15 +1,221 @@
-name: Build iOS (Swift)
+# =============================================================================
+# 浮页 Swift 版 workflow 替换稿（含 Legado JVM 引擎）
+# 用法：整份粘贴覆盖 Pagelet 仓库 .github/workflows/main.yml（或现有
+# workflow 文件）后手动提交——Muse 的 GitHub App 无权写 workflow。
+# 前提：native/legado_engine/、Fuye/Engine/LegadoHost.swift、
+# LegadoRuntime.swift、LegadoJvmEngineAdapter.swift、LICENSE 已随普通
+# 提交进入仓库。说明见 docs/legado-jvm-swift.md。
+# legado-xcframework 冷构建可能数小时（macos-26-intel 10 倍计费），
+# 缓存命中后分钟级；失败时 build job 降级打 -nojvm 包，不静默冒充。
+# =============================================================================
+
+name: Build iOS (Swift + Legado JVM)
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      ios_jvm:
+        description: 'auto = 能编则带 JVM，失败降级 -nojvm；require = JVM 失败红灯；off = 跳过 JVM'
+        required: false
+        type: choice
+        default: 'auto'
+        options: ['auto', 'require', 'off']
+
+env:
+  OPENJDK_MOBILE_COMMIT: ''
+
 jobs:
+  legado-xcframework:
+    name: Build LegadoCoreEngine.xcframework (iOS JVM)
+    # Leaflow 构建脚本假设 x86_64 Mac（Boot JDK 26 为 macos-x64、Host JDK
+    # 配置 macosx-x86_64-server-release、模拟器切片 x86_64），故用 Intel
+    # runner；arm64 runner 上大概率编不过。macOS runner 计费分钟数有倍率，
+    # 冷构建（OpenJDK Host + 双切片）可能数小时，缓存命中后为分钟级。
+    runs-on: macos-26-intel
+    timeout-minutes: 350
+    if: ${{ inputs.ios_jvm != 'off' }}
+    # auto 模式下本 job 失败不拖垮整条流水线：ios job 会降级打无 JVM 的
+    # IPA（文件名带 -nojvm）。require 模式下失败即红灯。
+    continue-on-error: ${{ inputs.ios_jvm != 'require' }}
+    outputs:
+      built: ${{ steps.verify.outputs.built }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore xcframework from cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: legado-xcframework.tar.gz
+          # 引擎源码或构建脚本一变就重新编译；改缓存格式/Xcode 大版本时
+          # 手动 bump 末尾的 v1。
+          key: legado-xcframework-${{ hashFiles('native/legado_engine/LegadoJvmEngine/**', 'native/legado_engine/OpenJdkMobile/**') }}-xcode26-v1
+
+      - name: Select Xcode 26.5+
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          ls -d /Applications/Xcode_*.app || true
+          XCODE_APP="$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n1)"
+          if [ -z "$XCODE_APP" ]; then
+            echo "::error::No Xcode 26.x found on this runner image"
+            exit 1
+          fi
+          VERSION="$(basename "$XCODE_APP" | sed -E 's/Xcode_([0-9.]+)\.app/\1/')"
+          LOWEST="$(printf '26.5\n%s\n' "$VERSION" | sort -V | head -n1)"
+          if [ "$LOWEST" != "26.5" ]; then
+            echo "::error::Xcode $VERSION < 26.5 (Leaflow build requirement)"
+            exit 1
+          fi
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          xcodebuild -version
+          uname -m
+          df -h /
+
+      # JDK 21：Gradle 8.13 与 Kotlin/JVM 21 字节码目标（脚本约定路径
+      # $HOME/.local/legado-toolchain/jdk21/Contents/Home）。
+      - name: Set up JDK 21
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Link JDK 21 into legado toolchain dir
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.local/legado-toolchain/jdk21/Contents"
+          ln -sfn "$JAVA_HOME" "$HOME/.local/legado-toolchain/jdk21/Contents/Home"
+          "$HOME/.local/legado-toolchain/jdk21/Contents/Home/bin/java" -version
+
+      # 自动准备 Boot JDK 26、GNU 工具、Gradle 8.13、libffi-ios 与
+      # openjdk/mobile 源码到 $HOME/.local/legado-toolchain。
+      - name: Set up OpenJDK Mobile toolchain
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: bash native/legado_engine/OpenJdkMobile/scripts/setup_toolchain.sh
+
+      - name: Pin openjdk/mobile commit (optional)
+        if: steps.cache.outputs.cache-hit != 'true' && env.OPENJDK_MOBILE_COMMIT != ''
+        run: |
+          cd "$HOME/.local/legado-toolchain/src/openjdk-mobile"
+          git fetch --depth 1 origin "$OPENJDK_MOBILE_COMMIT"
+          git checkout --detach "$OPENJDK_MOBILE_COMMIT"
+
+      - name: Record openjdk/mobile HEAD
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          HEAD="$(git -C "$HOME/.local/legado-toolchain/src/openjdk-mobile" log -1 --oneline)"
+          echo "openjdk/mobile HEAD: $HEAD"
+          echo "- openjdk/mobile HEAD: \`$HEAD\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # macOS Host JDK：打包 jimage 时要用同版本 jmod/jlink。
+      - name: Build macOS Host JDK
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          cd "$HOME/.local/legado-toolchain/src/openjdk-mobile"
+          PATH="$HOME/.local/legado-toolchain/tools/bin:$PATH" \
+            bash configure \
+              --with-conf-name=macosx-x86_64-server-release \
+              --with-boot-jdk="$HOME/.local/legado-toolchain/jdk26/Contents/Home" \
+              --disable-warnings-as-errors \
+              --enable-headless-only
+          PATH="$HOME/.local/legado-toolchain/tools/bin:$PATH" \
+            make CONF=macosx-x86_64-server-release JOBS="$(sysctl -n hw.ncpu)" jdk-image
+
+      # iOS 静态库：模拟器 x86_64 + 真机 arm64（build_xcframework.sh 的
+      # jimage 组装同时依赖两个切片，不能只编真机）。
+      - name: Build OpenJDK iOS static libs (sim x86_64 + device arm64)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: bash native/legado_engine/OpenJdkMobile/scripts/build_openjdk_ios.sh all
+
+      - name: Build LegadoCoreEngine.xcframework
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: bash native/legado_engine/LegadoJvmEngine/scripts/build_xcframework.sh
+
+      - name: Package and verify xcframework
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          DIST="native/legado_engine/LegadoJvmEngine/dist"
+          test -d "$DIST/LegadoCoreEngine.xcframework"
+          du -sh "$DIST/LegadoCoreEngine.xcframework"
+          find "$DIST/LegadoCoreEngine.xcframework" -maxdepth 2 -name 'Info.plist' -print \
+            -exec /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' {} \; || true
+          tar -czf legado-xcframework.tar.gz -C "$DIST" LegadoCoreEngine.xcframework
+          ls -lh legado-xcframework.tar.gz
+          shasum -a 256 legado-xcframework.tar.gz
+          df -h /
+
+      - name: Save xcframework to cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: legado-xcframework.tar.gz
+          key: legado-xcframework-${{ hashFiles('native/legado_engine/LegadoJvmEngine/**', 'native/legado_engine/OpenJdkMobile/**') }}-xcode26-v1
+
+      - name: Verify tarball present
+        id: verify
+        run: |
+          test -f legado-xcframework.tar.gz
+          ls -lh legado-xcframework.tar.gz
+          echo "built=true" >> "$GITHUB_OUTPUT"
+          if [ "${{ steps.cache.outputs.cache-hit }}" = "true" ]; then
+            echo "- LegadoCoreEngine.xcframework: cache hit" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- LegadoCoreEngine.xcframework: freshly built" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: legado-xcframework
+          path: legado-xcframework.tar.gz
+          retention-days: 7
+
   build:
-    runs-on: macos-latest
+    name: Build iOS unsigned IPA
+    runs-on: macos-26
+    timeout-minutes: 90
+    needs: [legado-xcframework]
+    if: ${{ !cancelled() }}
     steps:
       - uses: actions/checkout@v4
       - name: Restore app icon
         run: bash .github/scripts/restore-icon.sh
+      - name: Download LegadoCoreEngine.xcframework
+        if: ${{ inputs.ios_jvm != 'off' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: legado-xcframework
+      # 有 xcframework：放 Frameworks/ 并给 project.yml 的 Fuye target
+      # 注入 dependencies（链接+Embed），canImport 走真实现；
+      # 没有：保持工程原样，引擎不可用如实提示，包名带 -nojvm。
+      - name: Embed JVM framework (or fall back to no-JVM)
+        run: |
+          if [ -f legado-xcframework.tar.gz ]; then
+            mkdir -p Frameworks
+            tar -xzf legado-xcframework.tar.gz -C Frameworks
+            test -d Frameworks/LegadoCoreEngine.xcframework
+            python3 - <<'PYEOF'
+          import pathlib
+          p = pathlib.Path('project.yml')
+          s = p.read_text()
+          dep = "    dependencies:\n      - framework: Frameworks/LegadoCoreEngine.xcframework\n        embed: true\n        codeSign: true\n"
+          marker = "        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon\n"
+          assert marker in s and 'LegadoCoreEngine' not in s
+          p.write_text(s.replace(marker, marker + dep))
+          print(p.read_text())
+          PYEOF
+            echo "LEGADO_JVM=1" >> "$GITHUB_ENV"
+            echo "- IPA: WITH Legado JVM engine (iOS 16+)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::LegadoCoreEngine.xcframework unavailable; building no-JVM IPA"
+            echo "LEGADO_JVM=0" >> "$GITHUB_ENV"
+            echo "- IPA: WITHOUT JVM engine (fallback)" >> "$GITHUB_STEP_SUMMARY"
+            if [ "${{ inputs.ios_jvm }}" = "require" ]; then
+              echo "::error::ios_jvm=require but xcframework build failed"
+              exit 1
+            fi
+          fi
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Generate project
@@ -21,11 +227,24 @@ jobs:
             -configuration Release \
             CODE_SIGNING_ALLOWED=NO \
             -derivedDataPath build
-      - name: Package IPA
+      - name: Package IPA (versioned, verify JVM presence)
         run: |
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/Fuye.app Payload/
-          V=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Fuye/Info.plist); B=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' Fuye/Info.plist); zip -qr "fuye-swift-v$V-build$B-ios-unsigned.ipa" Payload; echo "IPA=fuye-swift-v$V-build$B-ios-unsigned.ipa" >> $GITHUB_ENV
+          if [ "$LEGADO_JVM" = "1" ]; then
+            test -d Payload/Fuye.app/Frameworks/LegadoCoreEngine.framework
+            du -sh Payload/Fuye.app/Frameworks/LegadoCoreEngine.framework
+            SUFFIX="ios-unsigned"
+          else
+            test ! -e Payload/Fuye.app/Frameworks/LegadoCoreEngine.framework
+            SUFFIX="ios-nojvm-unsigned"
+          fi
+          V=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Fuye/Info.plist)
+          B=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' Fuye/Info.plist)
+          IPA="fuye-swift-v$V-build$B-$SUFFIX.ipa"
+          zip -qr "$IPA" Payload
+          ls -lh "$IPA"
+          echo "IPA=$IPA" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.IPA }}
