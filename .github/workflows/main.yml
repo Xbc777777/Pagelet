@@ -1,0 +1,32 @@
+name: Build iOS (Swift)
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore app icon
+        run: bash .github/scripts/restore-icon.sh
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate project
+        run: xcodegen generate
+      - name: Build unsigned
+        run: |
+          xcodebuild -project Fuye.xcodeproj -scheme Fuye \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath build
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/Fuye.app Payload/
+          V=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Fuye/Info.plist); B=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' Fuye/Info.plist); zip -qr "fuye-swift-v$V-build$B-ios-unsigned.ipa" Payload; echo "IPA=fuye-swift-v$V-build$B-ios-unsigned.ipa" >> $GITHUB_ENV
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.IPA }}
+          path: ${{ env.IPA }}
