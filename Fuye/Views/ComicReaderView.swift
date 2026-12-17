@@ -1,0 +1,396 @@
+import SwiftUI
+import UIKit
+
+// MARK: - 漫画阅读器（竖滑 / 横翻 / 捏合缩放 / 进度续读）
+//
+// - 竖滑：LazyVStack 整页宽连续滚动，点页进全屏捏合放大；
+// - 横翻：TabView 分页，页内直接捏合缩放、双击放大/还原、放大后拖动平移；
+// - 进度走 store.recordProgress（pageIndex = 页码），进接着读；
+// - 模式选择用 Persistence 自己的键持久化，不动 AppStore。
+
+struct ZoomImageItem: Identifiable {
+    var path: String
+    var id: String { path }
+}
+
+/// 本地图片普通展示（降采样 + 缓存，异步解码不卡滚动）。
+struct LocalFileImageView: View {
+    var path: String
+    var maxPixel: CGFloat = 1600
+    @State private var image: UIImage?
+    @State private var failed = false
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+            } else if failed {
+                ZStack {
+                    Color.gray.opacity(0.15)
+                    VStack(spacing: 6) {
+                        Image(systemName: "photo.badge.exclamationmark")
+                            .foregroundStyle(Yueli.secondary)
+                        Text("图片无法显示").font(.caption).foregroundStyle(Yueli.secondary)
+                    }
+                }
+                .frame(minHeight: 180)
+            } else {
+                ZStack {
+                    Color.gray.opacity(0.10)
+                    ProgressView()
+                }
+                .frame(minHeight: 180)
+            }
+        }
+        .task(id: path) {
+            let targetPath = path
+            let targetPixel = maxPixel
+            let loaded = await Task.detached(priority: .userInitiated) {
+                LocalImageLoader.image(atPath: targetPath, maxPixel: targetPixel)
+            }.value
+            if let loaded {
+                image = loaded
+                failed = false
+            } else {
+                failed = true
+            }
+        }
+    }
+}
+
+/// 可捏合缩放的图片：捏合 1–4 倍、放大后拖动平移、双击在 1 / 2.5 倍间切换。
+struct ZoomableImageView: View {
+    var path: String
+    var maxPixel: CGFloat = 2200
+    @State private var image: UIImage?
+    @State private var failed = false
+    @State private var scale: CGFloat = 1
+    @State private var lastScale: CGFloat = 1
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
+
+    var body: some View {
+        GeometryReader { geo in
+            Group {
+                if let image {
+                    let fitted = fittedSize(imageSize: image.size, in: geo.size)
+                    if scale > 1.01 {
+                        imageView(image, size: fitted).gesture(panGesture)
+                    } else {
+                        imageView(image, size: fitted)
+                    }
+                } else if failed {
+                    VStack(spacing: 8) {
+                        Image(systemName: "photo.badge.exclamationmark")
+                            .font(.system(size: 28)).foregroundStyle(.white.opacity(0.7))
+                        Text("图片无法显示").font(.subheadline).foregroundStyle(.white.opacity(0.7))
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ProgressView().tint(.white)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
+        }
+        .task(id: path) {
+            scale = 1
+            lastScale = 1
+            offset = .zero
+            lastOffset = .zero
+            let targetPath = path
+            let targetPixel = maxPixel
+            let loaded = await Task.detached(priority: .userInitiated) {
+                LocalImageLoader.image(atPath: targetPath, maxPixel: targetPixel)
+            }.value
+            if let loaded {
+                image = loaded
+                failed = false
+            } else {
+                failed = true
+            }
+        }
+    }
+
+    private func imageView(_ image: UIImage, size: CGSize) -> some View {
+        Image(uiImage: image)
+            .resizable()
+            .frame(width: size.width, height: size.height)
+            .scaleEffect(scale)
+            .offset(offset)
+            .gesture(magnificationGesture)
+            .onTapGesture(count: 2) {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    if scale > 1.01 {
+                        scale = 1
+                        lastScale = 1
+                        offset = .zero
+                        lastOffset = .zero
+                    } else {
+                        scale = 2.5
+                        lastScale = 2.5
+                    }
+                }
+            }
+    }
+
+    private var magnificationGesture: some Gesture {
+        MagnificationGesture()
+            .onChanged { value in
+                scale = min(max(lastScale * value, 1), 4)
+            }
+            .onEnded { _ in
+                lastScale = scale
+                if scale <= 1.01 {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        scale = 1
+                        offset = .zero
+                    }
+                    lastScale = 1
+                    lastOffset = .zero
+                }
+            }
+    }
+
+    private var panGesture: some Gesture {
+        DragGesture()
+            .onChanged { value in
+                offset = CGSize(
+                    width: lastOffset.width + value.translation.width,
+                    height: lastOffset.height + value.translation.height)
+            }
+            .onEnded { _ in
+                lastOffset = offset
+            }
+    }
+
+    private func fittedSize(imageSize: CGSize, in container: CGSize) -> CGSize {
+        guard imageSize.width > 0, imageSize.height > 0,
+              container.width > 0, container.height > 0 else {
+            return container
+        }
+        let ratio = min(container.width / imageSize.width,
+                        container.height / imageSize.height)
+        return CGSize(width: imageSize.width * ratio, height: imageSize.height * ratio)
+    }
+}
+
+struct ComicReaderView: View {
+    @EnvironmentObject var store: AppStore
+    var book: Book
+    var record: LocalBookRecord
+    var startPage: Int = 0
+
+    /// 0 竖滑 / 1 横翻
+    @State private var mode: Int = Persistence.load(Int.self, name: "comicReaderMode", fallback: 0)
+    @State private var pageIndex = 0
+    @State private var sliderValue: Double = 1
+    @State private var jumpTarget: Int?
+    @State private var zoomImage: ZoomImageItem?
+    @State private var sessionStart = Date()
+    @State private var lastProgressSave = Date.distantPast
+    @State private var didRestore = false
+    @State private var restoreSettled = false
+
+    private var pageCount: Int { record.pageFiles.count }
+    private var backdrop: Color { Color(red: 0.07, green: 0.065, blue: 0.06) }
+
+    var body: some View {
+        ZStack {
+            backdrop.ignoresSafeArea()
+            if pageCount == 0 {
+                VStack(spacing: 10) {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.system(size: 30)).foregroundStyle(.white.opacity(0.7))
+                    Text("没有可显示的漫画页").foregroundStyle(.white.opacity(0.7))
+                }
+            } else if mode == 0 {
+                verticalReader
+            } else {
+                horizontalReader
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            if pageCount > 0 { controlBar }
+        }
+        .navigationTitle(book.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            sessionStart = Date()
+            if !didRestore {
+                didRestore = true
+                pageIndex = min(max(startPage, 0), max(pageCount - 1, 0))
+                sliderValue = Double(pageIndex + 1)
+                if mode == 0 {
+                    jumpTarget = pageIndex
+                }
+                saveProgress(force: true)
+            }
+        }
+        .onChange(of: pageIndex) { newValue in
+            sliderValue = Double(newValue + 1)
+            saveProgress(force: false)
+        }
+        .onChange(of: mode) { newMode in
+            Persistence.save(newMode, name: "comicReaderMode")
+            if newMode == 0 {
+                jumpTarget = pageIndex
+            }
+        }
+        .onDisappear {
+            saveProgress(force: true)
+            ReadingActivityStore.record(
+                seconds: min(Date().timeIntervalSince(sessionStart), 4 * 3600),
+                pages: 0)
+        }
+        .fullScreenCover(item: $zoomImage) { item in
+            ZStack(alignment: .topTrailing) {
+                Color.black.ignoresSafeArea()
+                ZoomableImageView(path: item.path)
+                Button {
+                    zoomImage = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 30)).foregroundStyle(.white.opacity(0.85))
+                }
+                .padding(18)
+            }
+        }
+    }
+
+    // MARK: 竖滑
+
+    private var verticalReader: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 6) {
+                    ForEach(record.pageFiles.indices, id: \.self) { index in
+                        let path = LocalLibrary.fileURL(
+                            for: record, relative: record.pageFiles[index]).path
+                        LocalFileImageView(path: path, maxPixel: 1600)
+                            .frame(maxWidth: .infinity)
+                            .background(Color.white.opacity(0.04))
+                            .onTapGesture { zoomImage = ZoomImageItem(path: path) }
+                            .id(index)
+                            .onAppear {
+                                // 续读定位完成前不让首屏页的 onAppear 覆盖目标页。
+                                if mode == 0, restoreSettled, abs(index - pageIndex) <= 1 {
+                                    pageIndex = index
+                                }
+                            }
+                    }
+                }
+                .padding(.vertical, 6)
+            }
+            .onChange(of: jumpTarget) { target in
+                guard let target else { return }
+                withAnimation(.easeOut(duration: 0.25)) {
+                    proxy.scrollTo(target, anchor: .top)
+                }
+                jumpTarget = nil
+            }
+            .task {
+                // 首帧布局完成后再定位到续读页，避免 scrollTo 落空。
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                if mode == 0, pageIndex > 0 {
+                    proxy.scrollTo(pageIndex, anchor: .top)
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+                restoreSettled = true
+            }
+        }
+    }
+
+    // MARK: 横翻
+
+    private var horizontalReader: some View {
+        TabView(selection: $pageIndex) {
+            ForEach(record.pageFiles.indices, id: \.self) { index in
+                ZoomableImageView(
+                    path: LocalLibrary.fileURL(for: record, relative: record.pageFiles[index]).path)
+                    .tag(index)
+            }
+        }
+        .tabViewStyle(.page(indexDisplayMode: .never))
+    }
+
+    // MARK: 玻璃控制条
+
+    private var controlBar: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 12) {
+                Picker("模式", selection: $mode) {
+                    Text("竖滑").tag(0)
+                    Text("横翻").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 132)
+                Spacer()
+                Text("\(pageIndex + 1) / \(pageCount) 页")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Yueli.ink)
+                    .monospacedDigit()
+            }
+            HStack(spacing: 10) {
+                Button {
+                    goToPage(pageIndex - 1)
+                } label: {
+                    Image(systemName: "chevron.left")
+                }
+                .disabled(pageIndex <= 0)
+                if pageCount > 1 {
+                    Slider(
+                        value: $sliderValue,
+                        in: 1...Double(pageCount),
+                        step: 1
+                    ) { editing in
+                        if !editing {
+                            goToPage(Int(sliderValue.rounded()) - 1)
+                        }
+                    }
+                    .tint(Yueli.accent)
+                } else {
+                    Spacer()
+                }
+                Button {
+                    goToPage(pageIndex + 1)
+                } label: {
+                    Image(systemName: "chevron.right")
+                }
+                .disabled(pageIndex >= pageCount - 1)
+            }
+            .foregroundStyle(Yueli.ink)
+            Text(mode == 0 ? "点页可全屏捏合放大" : "捏合缩放 · 双击放大/还原")
+                .font(.caption2).foregroundStyle(Yueli.secondary)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 12)
+        .yueliGlass(.rounded(22), interactive: true)
+        .padding(.horizontal, 14).padding(.bottom, 10)
+    }
+
+    private func goToPage(_ index: Int) {
+        let target = min(max(index, 0), max(pageCount - 1, 0))
+        pageIndex = target
+        if mode == 0 {
+            jumpTarget = target
+        }
+        saveProgress(force: true)
+    }
+
+    private func saveProgress(force: Bool) {
+        guard pageCount > 0 else { return }
+        let now = Date()
+        // 滚动时页码变化频繁，节流落盘；离开页面时强制保存最终页。
+        if !force, now.timeIntervalSince(lastProgressSave) < 1.0 { return }
+        lastProgressSave = now
+        store.recordProgress(book: book, progress: ReadingProgress(
+            chapterIndex: 0,
+            chapterTitle: "第 \(pageIndex + 1) 页",
+            pageIndex: pageIndex,
+            totalChapters: pageCount,
+            lastReadAt: now))
+    }
+}
