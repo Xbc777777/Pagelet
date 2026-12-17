@@ -21,7 +21,8 @@ struct ThemeWorkshopView: View {
     private var pack: ThemePack { themeStore.current }
     private var draftIsDirty: Bool { draft != pack }
 
-    var body: some View {
+    var body: some View { content.hidesTabBar() }
+    private var content: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 previewCard
@@ -61,9 +62,14 @@ struct ThemeWorkshopView: View {
         } message: {
             Text(alertMessage)
         }
-        .fileImporter(isPresented: $showFileImporter,
-                      allowedContentTypes: [.json, .plainText]) { result in
-            handleFileImport(result.map { (url: URL) -> [URL] in [url] })
+        .sheet(isPresented: $showFileImporter) {
+            DocumentPicker(allowsMultipleSelection: false) { urls in
+                showFileImporter = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    handleFileImport(.success(urls))
+                }
+            } onCancel: { showFileImporter = false }
+            .ignoresSafeArea()
         }
     }
 
@@ -290,13 +296,13 @@ struct ThemeWorkshopView: View {
                 }
                 HStack(spacing: 12) {
                     Button("保存并应用") { saveDraft() }
-                        .buttonStyle(.borderedProminent)
+                        .systemGlassButton(prominent: true)
                         .tint(pack.accent)
                     Button("重置编辑") {
                         draft = themeStore.current
                         statusMessage = nil
                     }
-                    .buttonStyle(.bordered)
+                    .systemGlassButton()
                     .tint(pack.secondary)
                     Spacer()
                 }
@@ -315,7 +321,7 @@ struct ThemeWorkshopView: View {
                         Label("导出当前主题", systemImage: "square.and.arrow.up")
                             .font(.subheadline.weight(.semibold))
                     }
-                    .buttonStyle(.bordered)
+                    .systemGlassButton()
                     .tint(pack.accent)
                     Button {
                         UIPasteboard.general.string = themeStore.exportJSON(pack)
@@ -324,7 +330,7 @@ struct ThemeWorkshopView: View {
                         Label("复制 JSON", systemImage: "doc.on.doc")
                             .font(.subheadline.weight(.semibold))
                     }
-                    .buttonStyle(.bordered)
+                    .systemGlassButton()
                     .tint(pack.accent)
                     Spacer()
                 }
@@ -348,11 +354,11 @@ struct ThemeWorkshopView: View {
                 }
                 HStack(spacing: 12) {
                     Button("从文本导入") { handleImportText(importText) }
-                        .buttonStyle(.borderedProminent)
+                        .systemGlassButton(prominent: true)
                         .tint(pack.accent)
                         .disabled(importText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     Button("从文件导入") { showFileImporter = true }
-                        .buttonStyle(.bordered)
+                        .systemGlassButton()
                         .tint(pack.accent)
                     Spacer()
                 }

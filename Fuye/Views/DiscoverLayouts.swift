@@ -58,14 +58,8 @@ enum DiscoverLayout: String, Codable, CaseIterable, Identifiable {
 /// 确定性配色（按名字取色，同一分类每次同色，不用随机 hashValue）。
 enum DiscoverPalette {
     static let colors: [Color] = [
-        Color(red: 0.180, green: 0.620, blue: 0.482), // 月璃绿
-        Color(red: 0.780, green: 0.420, blue: 0.310), // 陶土
-        Color(red: 0.360, green: 0.470, blue: 0.720), // 雾蓝
-        Color(red: 0.720, green: 0.550, blue: 0.220), // 赭金
-        Color(red: 0.500, green: 0.380, blue: 0.640), // 葡萄紫
-        Color(red: 0.300, green: 0.580, blue: 0.600), // 青瓷
-        Color(red: 0.760, green: 0.480, blue: 0.560), // 豆沙粉
-        Color(red: 0.440, green: 0.520, blue: 0.300), // 苔绿
+        .accentColor, .orange, .blue, .purple,
+        .pink, .indigo, .teal, .brown,
     ]
 
     static func color(for name: String) -> Color {
@@ -75,25 +69,56 @@ enum DiscoverPalette {
 }
 
 /// 封面图：fit = 按宽度完整显示不拉伸不裁切；fill = 填满裁切（网格/海报用）。
+/// 带书源 Referer 请求头加载（防盗链封面），支持本地文件与 data URI；
 /// 无封面或加载失败时用书名占位，不造假图。
 struct CoverArt: View {
     var book: Book
     var fit: Bool = false
+    @State private var image: UIImage?
 
     var body: some View {
-        AsyncImage(url: book.coverUrl.flatMap(URL.init)) { phase in
-            switch phase {
-            case .success(let image):
-                if fit {
-                    image.resizable().scaledToFit()
-                } else {
-                    image.resizable().scaledToFill()
-                }
-            case .empty, .failure:
-                placeholder
-            @unknown default:
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: fit ? .fit : .fill)
+            } else {
                 placeholder
             }
+        }
+        .task(id: book.coverUrl) { await load() }
+    }
+
+    private func load() async {
+        image = nil
+        guard let cover = book.coverUrl, !cover.isEmpty else { return }
+        if cover.hasPrefix("file://"), let path = URL(string: cover)?.path {
+            image = LocalImageLoader.image(atPath: path, maxPixel: 900)
+            return
+        }
+        if cover.hasPrefix("data:"), let comma = cover.firstIndex(of: ","),
+           let data = Data(base64Encoded: String(cover[cover.index(after: comma)...])) {
+            image = UIImage(data: data)
+            return
+        }
+        guard let url = URL(string: cover) else { return }
+        if let cached = CoverCache.shared.image(for: cover) {
+            image = cached
+            return
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        // 防盗链：Referer 用书源站根，UA 用移动 Safari。
+        if let source = URL(string: book.sourceUrl), let host = source.host {
+            request.setValue("\(source.scheme ?? "https")://\(host)/",
+                             forHTTPHeaderField: "Referer")
+        }
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+                         forHTTPHeaderField: "User-Agent")
+        if let (data, _) = try? await URLSession.shared.data(for: request),
+           let loaded = UIImage(data: data) {
+            CoverCache.shared.store(loaded, for: cover)
+            image = loaded
         }
     }
 
@@ -112,37 +137,86 @@ struct CoverArt: View {
     }
 }
 
-/// 真实状态行：kind / latestChapter 有才显示，都没有整块不出现。
+/// 封面内存缓存，避免滚动反复拉图。
+final class CoverCache {
+    static let shared = CoverCache()
+    private let cache = NSCache<NSString, UIImage>()
+    func image(for key: String) -> UIImage? { cache.object(forKey: key as NSString) }
+    func store(_ image: UIImage, for key: String) {
+        cache.setObject(image, forKey: key as NSString)
+    }
+}
+
+/// 真实状态行：状态（完本/连载只认 kind 明确写的）/ 最新章 / 字数 / 更新时间，
+/// 有才显示，都没有整块不出现，绝不写死「连载」。
 struct BookMetaLine: View {
     var book: Book
     var dark: Bool = false
     var alignment: HorizontalAlignment = .leading
 
-    private var kind: String? {
+    private var status: String? {
+        guard let kind = book.kind else { return nil }
+        if kind.contains("完本") || kind.contains("完结") || kind.contains("已完") {
+            return "完本"
+        }
+        if kind.contains("连载") || kind.contains("更新中") {
+            return "连载"
+        }
+        return nil
+    }
+
+    private var kindText: String? {
         guard let kind = book.kind?.trimmingCharacters(in: .whitespacesAndNewlines),
               !kind.isEmpty else { return nil }
         return kind
     }
 
-    private var latest: String? {
-        guard let latest = book.latestChapter?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !latest.isEmpty else { return nil }
-        return latest
+    private func clean(_ value: String?) -> String? {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.isEmpty else { return nil }
+        return value
     }
 
     var body: some View {
-        if kind != nil || latest != nil {
+        let latest = clean(book.latestChapter)
+        let words = clean(book.wordCount)
+        let updated = clean(book.updateTime)
+        if status != nil || kindText != nil || latest != nil || words != nil || updated != nil {
             VStack(alignment: alignment, spacing: 2) {
-                if let kind {
-                    Text(kind)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(dark ? Color(red: 0.85, green: 0.72, blue: 0.42) : Yueli.accent)
-                        .lineLimit(1)
+                HStack(spacing: 6) {
+                    if let status {
+                        Text(status)
+                            .font(.system(size: 11, weight: .bold))
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background((dark ? Color(red: 0.85, green: 0.72, blue: 0.42)
+                                              : Yueli.accent).opacity(0.16), in: Capsule())
+                            .foregroundStyle(dark ? Color(red: 0.85, green: 0.72, blue: 0.42)
+                                                  : Yueli.accent)
+                    }
+                    if let kindText, kindText != status {
+                        Text(kindText)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(dark ? Color(red: 0.85, green: 0.72, blue: 0.42)
+                                                  : Yueli.accent)
+                            .lineLimit(1)
+                    }
+                    if let words {
+                        Text(words)
+                            .font(.system(size: 12))
+                            .foregroundStyle(dark ? Color.white.opacity(0.7) : Yueli.secondary)
+                            .lineLimit(1)
+                    }
                 }
                 if let latest {
                     Text("最新：\(latest)")
                         .font(.system(size: 12))
                         .foregroundStyle(dark ? Color.white.opacity(0.75) : Yueli.secondary)
+                        .lineLimit(1)
+                }
+                if let updated {
+                    Text("更新于 \(updated)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(dark ? Color.white.opacity(0.6) : Yueli.secondary)
                         .lineLimit(1)
                 }
             }
@@ -229,43 +303,69 @@ struct LoadMoreFooter: View {
     }
 }
 
-/// 空状态：没源 / 加载中 / 该分类无书，如实区分，不拿假书填充。
+/// 空状态：加载中 / 没源 / 加载失败 / 该分类无书，如实区分并给恢复动作，
+/// 不拿假书填充。
 struct DiscoverEmptyView: View {
     @EnvironmentObject var store: AppStore
     var dark: Bool = false
+    @State private var showImport = false
+    @State private var showSearch = false
+
+    private var mainColor: Color { dark ? .white : Yueli.ink }
+    private var subColor: Color { dark ? Color.white.opacity(0.7) : Yueli.secondary }
 
     var body: some View {
         VStack(spacing: 10) {
             if store.isLoadingDiscover {
                 ProgressView()
-                Text("正在拉取书单…")
-                    .font(.subheadline)
-                    .foregroundStyle(dark ? Color.white.opacity(0.8) : Yueli.secondary)
+                Text("正在拉取\(store.selectedCategory.map { "「\($0.name)」" } ?? "")书单…")
+                    .font(.subheadline).foregroundStyle(subColor)
             } else if store.currentSource == nil {
                 Image(systemName: "books.vertical")
-                    .font(.system(size: 30))
-                    .foregroundStyle(dark ? Color.white.opacity(0.7) : Yueli.secondary)
+                    .font(.system(size: 30)).foregroundStyle(subColor)
                 Text("还没有可用书源")
                     .font(.system(size: 16, weight: .semibold, design: .serif))
-                    .foregroundStyle(dark ? .white : Yueli.ink)
-                Text("先到「我的」添加书源，再回来逛发现。")
-                    .font(.subheadline)
-                    .foregroundStyle(dark ? Color.white.opacity(0.7) : Yueli.secondary)
+                    .foregroundStyle(mainColor)
+                Text("添加书源后就能逛发现，导入先检测勾选。")
+                    .font(.subheadline).foregroundStyle(subColor)
+                Button("添加书源") { showImport = true }
+                    .systemGlassButton(prominent: true)
+            } else if let error = store.lastError {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 30)).foregroundStyle(subColor)
+                Text("书单加载失败")
+                    .font(.system(size: 16, weight: .semibold, design: .serif))
+                    .foregroundStyle(mainColor)
+                Text(error)
+                    .font(.subheadline).foregroundStyle(subColor)
+                    .multilineTextAlignment(.center).lineLimit(3)
+                HStack(spacing: 10) {
+                    Button("重试") { Task { await store.loadDiscover() } }
+                        .systemGlassButton(prominent: true)
+                    Button("去搜索") { showSearch = true }
+                        .systemGlassButton()
+                }
             } else {
                 Image(systemName: "tray")
-                    .font(.system(size: 30))
-                    .foregroundStyle(dark ? Color.white.opacity(0.7) : Yueli.secondary)
+                    .font(.system(size: 30)).foregroundStyle(subColor)
                 Text("这个分类暂时没有书")
                     .font(.system(size: 16, weight: .semibold, design: .serif))
-                    .foregroundStyle(dark ? .white : Yueli.ink)
+                    .foregroundStyle(mainColor)
                 Text("换个分类或书源试试。")
-                    .font(.subheadline)
-                    .foregroundStyle(dark ? Color.white.opacity(0.7) : Yueli.secondary)
+                    .font(.subheadline).foregroundStyle(subColor)
+                HStack(spacing: 10) {
+                    Button("重试") { Task { await store.loadDiscover() } }
+                        .systemGlassButton(prominent: true)
+                    Button("去搜索") { showSearch = true }
+                        .systemGlassButton()
+                }
             }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 36)
         .padding(.horizontal, 20)
+        .sheet(isPresented: $showImport) { SourceImportView().glassSheet() }
+        .sheet(isPresented: $showSearch) { SearchView().glassSheet() }
     }
 }
 
@@ -273,12 +373,16 @@ struct DiscoverEmptyView: View {
 struct DanmakuLayer: View {
     var books: [Book]
     var dark: Bool = false
+    /// 按住暂停（方便点选），由宿主长按控制。
+    var paused: Bool = false
     var onTap: (Book) -> Void
+
+    @State private var frozenAt: Date?
 
     var body: some View {
         GeometryReader { geo in
             TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
-                let t = context.date.timeIntervalSinceReferenceDate
+                let t = (paused ? (frozenAt ?? context.date) : context.date).timeIntervalSinceReferenceDate
                 ZStack {
                     ForEach(0..<min(books.count, 10), id: \.self) { i in
                         let book = books[i]
@@ -289,9 +393,9 @@ struct DanmakuLayer: View {
                             .truncatingRemainder(dividingBy: span)
                         Button { onTap(book) } label: {
                             HStack(spacing: 5) {
-                                Image(systemName: "book.closed.fill")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(Yueli.accent)
+                                CoverArt(book: book)
+                                    .frame(width: 16, height: 22)
+                                    .clipShape(RoundedRectangle(cornerRadius: 3))
                                 Text(book.title)
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(dark ? .white : Yueli.ink)
@@ -308,25 +412,35 @@ struct DanmakuLayer: View {
                 }
             }
         }
+        .onChange(of: paused) { isPaused in
+            frozenAt = isPaused ? Date() : nil
+        }
     }
 }
 
-/// 右侧正中间分类滚轮：上下拨动吸附切换，点按也可切。只露选中附近几个分类，不显示分类数量。
+/// 右侧正中间分类滚轮：上下拨动跟手偏移，松手吸附停稳后才切分类
+/// （连拨不逐格重拉）；点邻项直接切。只露选中附近几个，不显示分类数量。
 struct CategoryWheel: View {
     var categories: [DiscoverCategory]
     var selected: DiscoverCategory?
     var onSelect: (DiscoverCategory) -> Void
 
-    @State private var lastY: CGFloat = 0
-    @State private var accum: CGFloat = 0
+    @State private var dragOffset: CGFloat = 0
 
     private var selectedIndex: Int {
         categories.firstIndex { $0 == selected } ?? 0
     }
 
+    /// 拖动中的预览中心（不触发切分类）。
+    private var previewIndex: Int {
+        let steps = Int((-dragOffset / 34).rounded())
+        return min(max(selectedIndex + steps, 0), max(categories.count - 1, 0))
+    }
+
     private var windowIndices: [Int] {
         guard !categories.isEmpty else { return [] }
-        let start = min(max(0, selectedIndex - 2), max(0, categories.count - 5))
+        let center = dragOffset == 0 ? selectedIndex : previewIndex
+        let start = min(max(0, center - 2), max(0, categories.count - 5))
         return Array(start..<min(categories.count, start + 5))
     }
 
@@ -338,17 +452,17 @@ struct CategoryWheel: View {
                     .foregroundStyle(Yueli.secondary)
                 ForEach(windowIndices, id: \.self) { i in
                     let cat = categories[i]
-                    let isSelected = i == selectedIndex
-                    let distance = abs(i - selectedIndex)
+                    let isCenter = i == (dragOffset == 0 ? selectedIndex : previewIndex)
+                    let distance = abs(i - previewIndex)
                     Button { onSelect(cat) } label: {
                         Text(cat.name)
-                            .font(.system(size: isSelected ? 13 : 12,
-                                          weight: isSelected ? .bold : .regular))
-                            .foregroundStyle(isSelected ? .white : Yueli.ink)
+                            .font(.system(size: isCenter ? 13 : 12,
+                                          weight: isCenter ? .bold : .regular))
+                            .foregroundStyle(isCenter ? .white : Yueli.ink)
                             .lineLimit(1)
                             .frame(width: 72, height: 32)
-                            .background(isSelected ? Yueli.accent : Color.clear, in: Capsule())
-                            .opacity(isSelected ? 1 : max(0.35, 1 - Double(distance) * 0.28))
+                            .background(isCenter ? Yueli.accent : Color.clear, in: Capsule())
+                            .opacity(isCenter ? 1 : max(0.35, 1 - Double(distance) * 0.28))
                     }
                     .buttonStyle(.plain)
                 }
@@ -359,32 +473,24 @@ struct CategoryWheel: View {
             .padding(.vertical, 8)
             .padding(.horizontal, 5)
             .yueliGlass(.rounded(24), interactive: true)
+            .offset(y: dragOffset * 0.18)
             .highPriorityGesture(
                 DragGesture(minimumDistance: 4)
-                    .onChanged { value in
-                        let dy = value.translation.height - lastY
-                        lastY = value.translation.height
-                        accum += dy
-                        if accum <= -30 {
-                            accum = 0
-                            step(1)
-                        } else if accum >= 30 {
-                            accum = 0
-                            step(-1)
+                    .onChanged { value in dragOffset = value.translation.height }
+                    .onEnded { value in
+                        // 速度加成：快拨多走几格，停稳才切一次分类。
+                        let predicted = value.predictedEndTranslation.height
+                        let steps = Int((-predicted / 34).rounded())
+                        let next = min(max(selectedIndex + steps, 0),
+                                       categories.count - 1)
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                            dragOffset = 0
+                        }
+                        if next != selectedIndex {
+                            onSelect(categories[next])
                         }
                     }
-                    .onEnded { _ in
-                        lastY = 0
-                        accum = 0
-                    }
             )
-        }
-    }
-
-    private func step(_ delta: Int) {
-        let next = min(max(selectedIndex + delta, 0), categories.count - 1)
-        if next != selectedIndex {
-            onSelect(categories[next])
         }
     }
 }
@@ -455,7 +561,7 @@ struct LayoutPickerView: View {
 
 // MARK: - 素页
 
-/// 素页（默认）：分类文字行 + 干净书单。
+/// 素页（默认）：分类文字行（自动滚到选中）+ 干净书单，近底自动加载更多。
 struct PlainLayout: View {
     @EnvironmentObject var store: AppStore
 
@@ -463,35 +569,53 @@ struct PlainLayout: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 if !store.categories.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 20) {
-                            ForEach(store.categories) { cat in
-                                let isSelected = store.selectedCategory == cat
-                                Button {
-                                    Task { await store.selectCategory(cat) }
-                                } label: {
-                                    VStack(spacing: 5) {
-                                        Text(cat.name)
-                                            .font(.system(size: 15,
-                                                          weight: isSelected ? .bold : .regular))
-                                            .foregroundStyle(isSelected ? Yueli.accent : Yueli.ink)
-                                        Capsule()
-                                            .fill(isSelected ? Yueli.accent : Color.clear)
-                                            .frame(width: 18, height: 3)
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 20) {
+                                ForEach(store.categories) { cat in
+                                    let isSelected = store.selectedCategory == cat
+                                    Button {
+                                        Task { await store.selectCategory(cat) }
+                                    } label: {
+                                        VStack(spacing: 5) {
+                                            Text(cat.name)
+                                                .font(.system(size: 15,
+                                                              weight: isSelected ? .bold : .regular))
+                                                .foregroundStyle(isSelected ? Yueli.accent : Yueli.ink)
+                                            Capsule()
+                                                .fill(isSelected ? Yueli.accent : Color.clear)
+                                                .frame(width: 18, height: 3)
+                                        }
                                     }
+                                    .buttonStyle(.plain)
+                                    .id(cat.id)
                                 }
-                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 2)
+                        }
+                        .onAppear {
+                            if let selected = store.selectedCategory {
+                                proxy.scrollTo(selected.id, anchor: .center)
                             }
                         }
-                        .padding(.horizontal, 2)
+                        .onChange(of: store.selectedCategory?.id) { id in
+                            if let id {
+                                withAnimation { proxy.scrollTo(id, anchor: .center) }
+                            }
+                        }
                     }
                 }
                 if store.discoverBooks.isEmpty {
                     DiscoverEmptyView()
                 } else {
                     LazyVStack(spacing: 0) {
-                        ForEach(store.discoverBooks) { book in
+                        ForEach(Array(store.discoverBooks.enumerated()), id: \.element.id) { i, book in
                             DiscoverBookRow(book: book)
+                                .onAppear {
+                                    if i >= store.discoverBooks.count - 4 {
+                                        Task { await store.loadMoreDiscover() }
+                                    }
+                                }
                             Divider().padding(.leading, 76)
                         }
                     }
@@ -539,16 +663,20 @@ struct MosaicLayout: View {
             return [.tile(focused, round: 0)] + books.map { MosaicItem.book($0) }
         }
         guard !tileCategories.isEmpty else { return books.map { MosaicItem.book($0) } }
+        // 随机 10 个瓷砖封顶、每瓷砖跟 5 本书，瓷砖用完只剩书，不轮转重复。
         var result: [MosaicItem] = []
         var bookIndex = 0
-        var round = 0
-        while bookIndex < books.count {
-            result.append(.tile(tileCategories[round % tileCategories.count], round: round))
+        for (round, tile) in tileCategories.enumerated() {
+            guard bookIndex < books.count else { break }
+            result.append(.tile(tile, round: round))
             for _ in 0..<5 where bookIndex < books.count {
                 result.append(.book(books[bookIndex]))
                 bookIndex += 1
             }
-            round += 1
+        }
+        while bookIndex < books.count {
+            result.append(.book(books[bookIndex]))
+            bookIndex += 1
         }
         return result
     }
@@ -571,12 +699,19 @@ struct MosaicLayout: View {
                     if store.discoverBooks.isEmpty && focused == nil {
                         DiscoverEmptyView()
                     } else {
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14),
-                                                 count: 3),
-                                  spacing: 16) {
-                            ForEach(items) { item in
-                                cell(for: item)
-                                    .id(item.id)
+                        // 三列瀑布：条目按序轮流进列，瓷砖自然分散左/中/右，
+                        // 不恒挤第一列。
+                        HStack(alignment: .top, spacing: 14) {
+                            ForEach(0..<3, id: \.self) { column in
+                                LazyVStack(spacing: 16) {
+                                    ForEach(Array(items.enumerated())
+                                                .filter { $0.offset % 3 == column },
+                                            id: \.element.id) { _, item in
+                                        cell(for: item)
+                                            .id(item.id)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
                             }
                         }
                         if store.discoverBooks.isEmpty {
@@ -663,7 +798,13 @@ struct MosaicLayout: View {
     }
 
     private func refreshTiles() {
-        tileCategories = Array(store.categories.shuffled().prefix(10))
+        // 种子按分类集合固定：进出混排流/加载更多瓷砖不换，换源才重抽。
+        var rng = SeededRNG(seed: store.categories.reduce(UInt64(146959)) {
+            $0 &* 1099511628211 &+ UInt64($1.name.unicodeScalars.reduce(0) { $0 + Int($1.value) })
+        })
+        var cats = store.categories
+        cats.shuffle(using: &rng)
+        tileCategories = Array(cats.prefix(10))
     }
 
     private func tileTap(_ cat: DiscoverCategory, anchor: String) {
@@ -723,6 +864,9 @@ struct OneBookLayout: View {
     @State private var index: Int = 0
     @State private var dragY: CGFloat = 0
     @State private var showWall = false
+    @State private var danmakuOn = true
+    @State private var danmakuPaused = false
+    @State private var pinchScale: CGFloat = 1
 
     private var books: [Book] { store.discoverBooks }
 
@@ -739,6 +883,7 @@ struct OneBookLayout: View {
                 } else {
                     ForEach(visibleIndices, id: \.self) { i in
                         page(book: books[i], isCurrent: i == index, geo: geo)
+                            .scaleEffect(i == index ? pinchScale : 1)
                             .offset(y: CGFloat(i - index) * geo.size.height + dragY)
                             .zIndex(i == index ? 1 : 0)
                     }
@@ -770,8 +915,15 @@ struct OneBookLayout: View {
             )
             .simultaneousGesture(
                 MagnificationGesture()
+                    .onChanged { value in
+                        pinchScale = min(max(value, 0.55), 1.12)
+                    }
                     .onEnded { value in
-                        if value < 0.75 && !books.isEmpty { showWall = true }
+                        // 捏合跟手缩放，松手过阈值落封面墙。
+                        if value < 0.78 && !books.isEmpty { showWall = true }
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                            pinchScale = 1
+                        }
                     }
             )
         }
@@ -816,12 +968,17 @@ struct OneBookLayout: View {
                 Spacer(minLength: 70)
                 // 封面完整显示：fit 不裁切，玻璃框托住。
                 CoverArt(book: book, fit: true)
-                    .frame(maxWidth: geo.size.width - 170,
-                           maxHeight: geo.size.height * 0.34)
+                    .frame(maxWidth: geo.size.width - 140,
+                           maxHeight: geo.size.height * 0.44)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .padding(10)
                     .yueliGlass(.rounded(20))
                 VStack(alignment: .leading, spacing: 6) {
+                    if let cat = store.selectedCategory {
+                        Text("— \(cat.name)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Yueli.accent)
+                    }
                     Text(book.title)
                         .font(.system(size: 22, weight: .bold, design: .serif))
                         .foregroundStyle(Yueli.ink)
@@ -841,7 +998,7 @@ struct OneBookLayout: View {
                     }
                     HStack(spacing: 10) {
                         NavigationLink { BookDetailView(book: book) } label: {
-                            Text("查看详情")
+                            Text("开始阅读")
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 20)
@@ -886,9 +1043,9 @@ struct OneBookLayout: View {
             .padding(.leading, 20)
             .padding(.trailing, 96) // 给右侧分类滚轮留位
             .overlay(alignment: .center) {
-                if isCurrent {
-                    // 同分类其他书的玻璃弹幕，点中跳到那本书。
-                    DanmakuLayer(books: otherBooks) { target in
+                if isCurrent && danmakuOn {
+                    // 同分类其他书的玻璃弹幕，点中跳到那本书；长按暂停方便点。
+                    DanmakuLayer(books: otherBooks, paused: danmakuPaused) { target in
                         if let i = books.firstIndex(where: { $0.id == target.id }) {
                             withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
                                 index = i
@@ -897,6 +1054,26 @@ struct OneBookLayout: View {
                     }
                     .frame(height: 160)
                     .offset(y: geo.size.height * 0.06)
+                    .onLongPressGesture(minimumDuration: 0.25) {
+                        danmakuPaused.toggle()
+                    }
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if isCurrent {
+                    Button {
+                        danmakuOn.toggle()
+                    } label: {
+                        Image(systemName: danmakuOn ? "text.bubble.fill" : "text.bubble")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Yueli.ink)
+                            .frame(width: 38, height: 38)
+                            .yueliGlass(.circle, interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.leading, 18)
+                    .padding(.top, 76)
+                    .accessibilityLabel(danmakuOn ? "关闭弹幕" : "打开弹幕")
                 }
             }
         }
@@ -923,49 +1100,70 @@ struct CoverWallView: View {
     var body: some View {
         ZStack {
             DawnBackground()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack {
-                        Text(categoryName)
-                            .font(.system(size: 24, weight: .bold, design: .serif))
-                            .foregroundStyle(Yueli.ink)
-                        Spacer()
-                        Button { dismiss() } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 15, weight: .bold))
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack {
+                            Text(categoryName)
+                                .font(.system(size: 24, weight: .bold, design: .serif))
                                 .foregroundStyle(Yueli.ink)
-                                .frame(width: 38, height: 38)
-                                .yueliGlass(.circle, interactive: true)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("关闭")
-                    }
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14),
-                                             count: 3),
-                              spacing: 16) {
-                        ForEach(0..<books.count, id: \.self) { i in
-                            Button {
-                                onPick(i)
-                                dismiss()
-                            } label: {
-                                BookCell(book: books[i])
-                                    .padding(4)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                            .stroke(i == selectedIndex
-                                                    ? Yueli.accent : Color.clear,
-                                                    lineWidth: 2.5)
-                                    )
+                            Spacer()
+                            Button { dismiss() } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundStyle(Yueli.ink)
+                                    .frame(width: 38, height: 38)
+                                    .yueliGlass(.circle, interactive: true)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("关闭")
                         }
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14),
+                                                 count: 3),
+                                  spacing: 16) {
+                            ForEach(0..<books.count, id: \.self) { i in
+                                Button {
+                                    onPick(i)
+                                    dismiss()
+                                } label: {
+                                    BookCell(book: books[i])
+                                        .padding(4)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                .stroke(i == selectedIndex
+                                                        ? Yueli.accent : Color.clear,
+                                                        lineWidth: 2.5)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .id(i)
+                                .onAppear {
+                                    if i >= books.count - 6 {
+                                        Task { await store.loadMoreDiscover() }
+                                    }
+                                }
+                            }
+                        }
+                        LoadMoreFooter()
                     }
-                    LoadMoreFooter()
+                    .padding(18)
+                    .padding(.bottom, 40)
                 }
-                .padding(18)
-                .padding(.bottom, 40)
+                .onAppear {
+                    // 进墙自动滚到当前本所在行。
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        proxy.scrollTo(selectedIndex, anchor: .center)
+                    }
+                }
             }
         }
+        .simultaneousGesture(
+            MagnificationGesture()
+                .onEnded { value in
+                    // 双指张开返回一屏一书。
+                    if value > 1.35 { dismiss() }
+                }
+        )
     }
 }
 
@@ -976,8 +1174,7 @@ struct CoverWallView: View {
 struct StreamLayout: View {
     @EnvironmentObject var store: AppStore
 
-    @State private var lastY: CGFloat = 0
-    @State private var accum: CGFloat = 0
+    @State private var dragY: CGFloat = 0
     @State private var danmakuBook: Book?
 
     private var selectedIndex: Int {
@@ -1012,9 +1209,17 @@ struct StreamLayout: View {
                     if store.discoverBooks.isEmpty {
                         DiscoverEmptyView()
                     } else {
+                        // 选中流带分叉出的前 3 本书节点，下方书单跳过不重复。
+                        bookNodes
                         LazyVStack(spacing: 0) {
-                            ForEach(store.discoverBooks) { book in
+                            ForEach(Array(store.discoverBooks.dropFirst(3).enumerated()),
+                                    id: \.element.id) { i, book in
                                 DiscoverBookRow(book: book)
+                                    .onAppear {
+                                        if i >= store.discoverBooks.count - 7 {
+                                            Task { await store.loadMoreDiscover() }
+                                        }
+                                    }
                                 Divider().padding(.leading, 76)
                             }
                         }
@@ -1027,6 +1232,34 @@ struct StreamLayout: View {
             .padding(.bottom, 110)
         }
         .navigationDestination(isPresented: Binding(get: { danmakuBook != nil }, set: { if !$0 { danmakuBook = nil } })) { if let book = danmakuBook { BookDetailView(book: book) } }
+    }
+
+    private var bookNodes: some View {
+        HStack(alignment: .top, spacing: 12) {
+            ForEach(Array(store.discoverBooks.prefix(3))) { book in
+                NavigationLink { BookDetailView(book: book) } label: {
+                    VStack(alignment: .leading, spacing: 5) {
+                        CoverArt(book: book)
+                            .frame(height: 118)
+                            .frame(maxWidth: .infinity)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        Text(book.title)
+                            .font(.system(size: 13, weight: .semibold, design: .serif))
+                            .foregroundStyle(Yueli.ink).lineLimit(1)
+                        if !book.author.isEmpty {
+                            Text(book.author)
+                                .font(.system(size: 11))
+                                .foregroundStyle(Yueli.secondary).lineLimit(1)
+                        }
+                        BookMetaLine(book: book)
+                    }
+                    .padding(9)
+                    .yueliGlass(.rounded(16), interactive: true)
+                }
+                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity)
+            }
+        }
     }
 
     private var ribbonArea: some View {
@@ -1100,10 +1333,10 @@ struct StreamLayout: View {
                 // 选中带飘书名弹幕（真实书名），点中进详情。
                 if let selected = store.selectedCategory,
                    let selOffset = cats.firstIndex(of: selected) {
-                    DanmakuLayer(books: store.discoverBooks) { book in
+                    DanmakuLayer(books: Array(store.discoverBooks.prefix(3))) { book in
                         danmakuBook = book
                     }
-                    .frame(height: 150)
+                    .frame(height: 44)
                     .padding(.leading, 108)
                     .position(x: geo.size.width / 2,
                               y: spacing * CGFloat(selOffset + 1))
@@ -1117,23 +1350,17 @@ struct StreamLayout: View {
                 .stroke(Yueli.border, lineWidth: 0.8)
         )
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .offset(y: dragY * 0.12)
         .highPriorityGesture(
             DragGesture(minimumDistance: 12)
-                .onChanged { value in
-                    let dy = value.translation.height - lastY
-                    lastY = value.translation.height
-                    accum += dy
-                    if accum <= -36 {
-                        accum = 0
-                        stepCategory(1)
-                    } else if accum >= 36 {
-                        accum = 0
-                        stepCategory(-1)
+                .onChanged { value in dragY = value.translation.height }
+                .onEnded { value in
+                    // 跟手拨动，松手按速度吸附停稳后只切一次分类。
+                    let steps = Int((-value.predictedEndTranslation.height / 44).rounded())
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                        dragY = 0
                     }
-                }
-                .onEnded { _ in
-                    lastY = 0
-                    accum = 0
+                    if steps != 0 { stepCategory(steps) }
                 }
         )
     }
@@ -1173,11 +1400,23 @@ struct TornShape: Shape {
 /// 上半部压缩，下方书单多露。
 struct PosterWallLayout: View {
     @EnvironmentObject var store: AppStore
+    @State private var posterBook: Book?
 
     private var selected: DiscoverCategory? { store.selectedCategory }
 
+    /// 侧海报 = 选中分类的邻居（±1~±3，靠边补位），不是表头前几个。
     private var others: [DiscoverCategory] {
-        store.categories.filter { $0 != selected }
+        let cats = store.categories
+        guard let selected, let idx = cats.firstIndex(of: selected) else {
+            return Array(cats.prefix(3))
+        }
+        var result: [DiscoverCategory] = []
+        for delta in [1, -1, 2, -2, 3, -3] {
+            let i = idx + delta
+            if cats.indices.contains(i) { result.append(cats[i]) }
+            if result.count == 3 { break }
+        }
+        return result
     }
 
     var body: some View {
@@ -1190,14 +1429,21 @@ struct PosterWallLayout: View {
                     if store.discoverBooks.isEmpty {
                         DiscoverEmptyView()
                     } else {
+                        // 第一本已在选中海报上，书单跳过不重复；近底自动加载。
                         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14),
                                                  count: 3),
                                   spacing: 16) {
-                            ForEach(store.discoverBooks) { book in
+                            ForEach(Array(store.discoverBooks.dropFirst().enumerated()),
+                                    id: \.element.id) { i, book in
                                 NavigationLink { BookDetailView(book: book) } label: {
                                     BookCell(book: book)
                                 }
                                 .buttonStyle(.plain)
+                                .onAppear {
+                                    if i >= store.discoverBooks.count - 7 {
+                                        Task { await store.loadMoreDiscover() }
+                                    }
+                                }
                             }
                         }
                         LoadMoreFooter()
@@ -1208,6 +1454,7 @@ struct PosterWallLayout: View {
             .padding(.top, 78)
             .padding(.bottom, 110)
         }
+        .navigationDestination(isPresented: Binding(get: { posterBook != nil }, set: { if !$0 { posterBook = nil } })) { if let book = posterBook { BookDetailView(book: book) } }
     }
 
     private var posterWall: some View {
@@ -1263,6 +1510,12 @@ struct PosterWallLayout: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(Color.white.opacity(0.9))
                         .lineLimit(1)
+                    if !first.author.isEmpty {
+                        Text(first.author)
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.white.opacity(0.75))
+                            .lineLimit(1)
+                    }
                 }
             }
             .padding(14)
@@ -1270,6 +1523,13 @@ struct PosterWallLayout: View {
         .clipShape(TornShape())
         .overlay(alignment: .topLeading) { tape.offset(x: 26, y: -7) }
         .shadow(color: Color.black.opacity(0.18), radius: 10, y: 5)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            // 点选中大海报打开该分类第一本书。
+            if let first = store.discoverBooks.first {
+                posterBook = first
+            }
+        }
     }
 
     private func poster(_ cat: DiscoverCategory, rotation: Double,
@@ -1324,19 +1584,21 @@ struct PosterWallLayout: View {
 
 // MARK: - 源塔罗
 
-/// 源塔罗：深紫天鹅绒星轨背景，牌扇左右滑动、选中牌始终居中翻开露封面，
-/// 侧牌金纹牌背无字。
+/// 源塔罗：牌扇是分类——横滑切分类、选中牌居中翻开露该分类第一本书封面；
+/// 下方「塔罗揭示」两张书牌（第 2、3 本）+ 跳过前 3 本的书单。
+/// 深紫天鹅绒星轨背景，侧牌金纹牌背无字。
 struct TarotLayout: View {
     @EnvironmentObject var store: AppStore
 
-    @State private var index: Int = 0
     @State private var dragX: CGFloat = 0
     @State private var detailBook: Book?
 
+    private var categories: [DiscoverCategory] { store.categories }
     private var books: [Book] { store.discoverBooks }
-    private var current: Book? {
-        books.indices.contains(index) ? books[index] : nil
+    private var selectedIndex: Int {
+        categories.firstIndex { $0 == store.selectedCategory } ?? 0
     }
+    private var firstBook: Book? { books.first }
 
     private let gold = Color(red: 0.85, green: 0.72, blue: 0.42)
     private let cream = Color(red: 0.96, green: 0.92, blue: 0.83)
@@ -1345,94 +1607,140 @@ struct TarotLayout: View {
         ZStack {
             tarotBackground
             ScrollView(showsIndicators: false) {
-            VStack(spacing: 12) {
-                categoryChips
-                    .padding(.top, 78)
-                if books.isEmpty {
-                    Spacer()
-                    DiscoverEmptyView(dark: true)
-                    Spacer()
-                } else {
-                    cardFan
-                        .frame(height: 310)
-                    if let current {
-                        VStack(spacing: 5) {
-                            Text(current.title)
-                                .font(.system(size: 20, weight: .bold, design: .serif))
-                                .foregroundStyle(cream)
+                VStack(spacing: 12) {
+                    if categories.isEmpty {
+                        Spacer(minLength: 120)
+                        DiscoverEmptyView(dark: true)
+                    } else {
+                        cardFan
+                            .frame(height: 330)
+                            .padding(.top, 70)
+                        if let cat = store.selectedCategory {
+                            Text(cat.name)
+                                .font(.system(size: 19, weight: .bold, design: .serif))
+                                .foregroundStyle(gold)
                                 .lineLimit(1)
-                            if !current.author.isEmpty {
-                                Text(current.author)
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(gold)
-                                    .lineLimit(1)
+                        }
+                        if books.isEmpty {
+                            DiscoverEmptyView(dark: true)
+                        } else {
+                            if let firstBook {
+                                VStack(spacing: 5) {
+                                    Text(firstBook.title)
+                                        .font(.system(size: 18, weight: .bold, design: .serif))
+                                        .foregroundStyle(cream)
+                                        .lineLimit(1)
+                                    if !firstBook.author.isEmpty {
+                                        Text(firstBook.author)
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(gold)
+                                            .lineLimit(1)
+                                    }
+                                    BookMetaLine(book: firstBook, dark: true, alignment: .center)
+                                }
+                                .padding(.horizontal, 24)
                             }
-                            BookMetaLine(book: current, dark: true, alignment: .center)
-                            if !current.intro.isEmpty {
-                                Text(current.intro)
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(cream.opacity(0.78))
-                                    .multilineTextAlignment(.center)
-                                    .lineLimit(2)
-                                    .padding(.horizontal, 34)
-                            }
+                            revealCards
+                            bookList
+                            LoadMoreFooter(dark: true)
+                            Text("左右滑动牌扇切分类 · 点中央牌看详情")
+                                .font(.system(size: 12))
+                                .foregroundStyle(cream.opacity(0.55))
                         }
                     }
-                    LoadMoreFooter(dark: true)
-                    Text("左右滑动抽牌 · 点中央牌看详情")
-                        .font(.system(size: 12))
-                        .foregroundStyle(cream.opacity(0.55))
                     Spacer(minLength: 0)
                 }
-            }
-            .padding(.bottom, 104)
+                .padding(.bottom, 104)
             }
         }
         .ignoresSafeArea(edges: .bottom)
         .navigationDestination(isPresented: Binding(get: { detailBook != nil }, set: { if !$0 { detailBook = nil } })) { if let book = detailBook { BookDetailView(book: book) } }
-        .onChange(of: store.selectedCategory?.id) { _ in index = 0 }
-        .onChange(of: books.count) { count in
-            if index >= count { index = max(0, count - 1) }
-        }
-        .onChange(of: index) { newIndex in
-            if newIndex >= books.count - 3 {
-                Task { await store.loadMoreDiscover() }
+    }
+
+    /// 塔罗揭示：第 2、3 本书牌。
+    private var revealCards: some View {
+        let reveal = Array(books.dropFirst().prefix(2))
+        return Group {
+            if !reveal.isEmpty {
+                HStack(spacing: 14) {
+                    ForEach(Array(reveal.enumerated()), id: \.element.id) { i, book in
+                        Button { detailBook = book } label: {
+                            VStack(spacing: 6) {
+                                Text(i == 0 ? "II" : "VII")
+                                    .font(.system(size: 12, weight: .bold, design: .serif))
+                                    .foregroundStyle(gold)
+                                CoverArt(book: book)
+                                    .frame(width: 86, height: 118)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .stroke(gold.opacity(0.7), lineWidth: 1.2)
+                                    )
+                                Text(book.title)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(cream)
+                                    .lineLimit(1)
+                                    .frame(width: 104)
+                            }
+                            .padding(10)
+                            .background(Color.white.opacity(0.07),
+                                        in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .stroke(gold.opacity(0.35), lineWidth: 0.8)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.top, 4)
             }
         }
     }
 
-    private var categoryChips: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 9) {
-                ForEach(store.categories) { cat in
-                    let isSelected = store.selectedCategory == cat
-                    Button {
-                        Task { await store.selectCategory(cat) }
-                    } label: {
-                        Text(cat.name)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(isSelected
-                                             ? Color(red: 0.16, green: 0.10, blue: 0.28)
-                                             : cream)
-                            .padding(.horizontal, 15)
-                            .padding(.vertical, 7)
-                            .background(isSelected ? gold : Color.white.opacity(0.13),
-                                        in: Capsule())
-                            .overlay(Capsule().stroke(gold.opacity(0.55), lineWidth: 0.8))
+    /// 书单：跳过牌扇/揭示已露的前 3 本。
+    private var bookList: some View {
+        LazyVStack(spacing: 0) {
+            ForEach(Array(books.dropFirst(3).enumerated()), id: \.element.id) { i, book in
+                Button { detailBook = book } label: {
+                    HStack(spacing: 12) {
+                        CoverArt(book: book)
+                            .frame(width: 44, height: 60)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(book.title)
+                                .font(.system(size: 15, weight: .semibold, design: .serif))
+                                .foregroundStyle(cream).lineLimit(1)
+                            if !book.author.isEmpty {
+                                Text(book.author)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(cream.opacity(0.7)).lineLimit(1)
+                            }
+                            BookMetaLine(book: book, dark: true)
+                        }
+                        Spacer(minLength: 0)
                     }
-                    .buttonStyle(.plain)
+                    .padding(.vertical, 8)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .onAppear {
+                    if i >= books.count - 7 {
+                        Task { await store.loadMoreDiscover() }
+                    }
+                }
+                Divider().background(gold.opacity(0.25)).padding(.leading, 56)
             }
-            .padding(.horizontal, 18)
         }
+        .padding(.horizontal, 20)
     }
 
     private var cardFan: some View {
         GeometryReader { geo in
             ZStack {
                 ForEach(visibleIndices, id: \.self) { i in
-                    let offset = i - index
-                    card(book: books[i], offset: offset, isSelected: offset == 0)
+                    let offset = i - selectedIndex
+                    card(category: categories[i], offset: offset, isSelected: offset == 0)
                         .position(x: geo.size.width / 2 + CGFloat(offset) * 66 + dragX,
                                   y: geo.size.height / 2 + CGFloat(abs(offset)) * 17)
                         .rotationEffect(.degrees(Double(offset) * 8))
@@ -1449,45 +1757,56 @@ struct TarotLayout: View {
                 DragGesture(minimumDistance: 18)
                     .onChanged { value in dragX = value.translation.width * 0.55 }
                     .onEnded { value in
-                        let t = value.translation.width
+                        // 速度吸附：快滑可连过多个分类，停稳只切一次。
+                        let steps = Int((-value.predictedEndTranslation.width / 72).rounded())
+                        let next = min(max(selectedIndex + steps, 0),
+                                       categories.count - 1)
                         withAnimation(.spring(response: 0.45, dampingFraction: 0.82)) {
-                            if t < -44 {
-                                index = min(index + 1, max(books.count - 1, 0))
-                            } else if t > 44 {
-                                index = max(index - 1, 0)
-                            }
                             dragX = 0
+                        }
+                        if next != selectedIndex {
+                            Task { await store.selectCategory(categories[next]) }
                         }
                     }
             )
-            .animation(.spring(response: 0.45, dampingFraction: 0.82), value: index)
+            .animation(.spring(response: 0.45, dampingFraction: 0.82), value: selectedIndex)
         }
     }
 
     private var visibleIndices: [Int] {
-        (index - 3...index + 3).filter { $0 >= 0 && $0 < books.count }
+        (selectedIndex - 4...selectedIndex + 4)
+            .filter { $0 >= 0 && $0 < categories.count }
     }
 
     @ViewBuilder
-    private func card(book: Book, offset: Int, isSelected: Bool) -> some View {
+    private func card(category: DiscoverCategory, offset: Int, isSelected: Bool) -> some View {
         if isSelected {
-            // 选中牌翻开：封面 + 书名/作者/真实状态，金边。
-            Button { detailBook = book } label: {
+            // 选中牌翻开：该分类第一本书封面 + 分类名，金边。点进详情。
+            Button {
+                if let firstBook { detailBook = firstBook }
+            } label: {
                 ZStack(alignment: .bottomLeading) {
-                    CoverArt(book: book)
-                        .frame(width: 154, height: 232)
-                        .clipped()
+                    if let firstBook {
+                        CoverArt(book: firstBook)
+                            .frame(width: 154, height: 232)
+                            .clipped()
+                    } else {
+                        LinearGradient(colors: [Color(red: 0.23, green: 0.14, blue: 0.42),
+                                                Color(red: 0.13, green: 0.08, blue: 0.28)],
+                                       startPoint: .top, endPoint: .bottom)
+                            .frame(width: 154, height: 232)
+                    }
                     LinearGradient(colors: [Color.clear, Color.black.opacity(0.62)],
                                    startPoint: .center, endPoint: .bottom)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(book.title)
-                            .font(.system(size: 15, weight: .bold, design: .serif))
-                            .foregroundStyle(.white)
+                        Text(category.name)
+                            .font(.system(size: 16, weight: .bold, design: .serif))
+                            .foregroundStyle(gold)
                             .lineLimit(2)
-                        if !book.author.isEmpty {
-                            Text(book.author)
-                                .font(.system(size: 11))
-                                .foregroundStyle(Color.white.opacity(0.85))
+                        if let firstBook {
+                            Text(firstBook.title)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white)
                                 .lineLimit(1)
                         }
                     }
@@ -1503,11 +1822,9 @@ struct TarotLayout: View {
             }
             .buttonStyle(.plain)
         } else {
-            // 侧牌：金纹牌背，无字。点按抽到中央。
+            // 侧牌：金纹牌背 + 分类名。点按滑到中央切分类。
             Button {
-                withAnimation(.spring(response: 0.45, dampingFraction: 0.82)) {
-                    index += offset
-                }
+                Task { await store.selectCategory(category) }
             } label: {
                 ZStack {
                     LinearGradient(colors: [Color(red: 0.23, green: 0.14, blue: 0.42),
@@ -1522,17 +1839,17 @@ struct TarotLayout: View {
                     Circle()
                         .stroke(gold.opacity(0.4), lineWidth: 0.8)
                         .frame(width: 66, height: 66)
-                    Image(systemName: "moon.stars.fill")
-                        .font(.system(size: 30))
-                        .foregroundStyle(gold)
-                    Image(systemName: "sparkle")
-                        .font(.system(size: 12))
-                        .foregroundStyle(gold.opacity(0.8))
-                        .offset(x: -46, y: -84)
-                    Image(systemName: "sparkle")
-                        .font(.system(size: 12))
-                        .foregroundStyle(gold.opacity(0.8))
-                        .offset(x: 46, y: 84)
+                    VStack(spacing: 8) {
+                        Image(systemName: "moon.stars.fill")
+                            .font(.system(size: 26))
+                            .foregroundStyle(gold)
+                        Text(category.name)
+                            .font(.system(size: 13, weight: .bold, design: .serif))
+                            .foregroundStyle(cream)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .padding(.horizontal, 14)
+                    }
                 }
                 .frame(width: 154, height: 232)
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -1587,5 +1904,16 @@ struct TarotLayout: View {
                 .offset(y: 40)
         }
         .ignoresSafeArea()
+    }
+}
+
+
+/// 确定性随机（混排瓷砖种子固定用）。
+struct SeededRNG: RandomNumberGenerator {
+    var state: UInt64
+    init(seed: UInt64) { state = seed == 0 ? 88172645463325252 : seed }
+    mutating func next() -> UInt64 {
+        state = state &* 6364136223846793005 &+ 1442695040888963407
+        return state >> 11
     }
 }

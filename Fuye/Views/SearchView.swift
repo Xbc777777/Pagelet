@@ -19,11 +19,11 @@ struct SearchView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack {
                         TextField("书名 / 作者", text: $keyword)
-                            .textFieldStyle(.roundedBorder)
+                            .glassField()
                             .submitLabel(.search)
                             .onSubmit { startSearch(keyword) }
                         Button("搜索") { startSearch(keyword) }
-                            .buttonStyle(.borderedProminent).tint(Yueli.accent)
+                            .systemGlassButton(prominent: true)
                             .disabled(keyword.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                     if searching, let update {

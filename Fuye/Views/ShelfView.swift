@@ -9,6 +9,8 @@ struct ShelfView: View {
     @State private var importing = false
     @State private var importAlert: String?
     @State private var pendingLocalDelete: ShelfEntry?
+    @State private var showSourceImport = false
+    @State private var pendingSourceImportText: String?
 
     var body: some View {
         NavigationStack {
@@ -57,12 +59,17 @@ struct ShelfView: View {
                     .yueliGlass(.rounded(20), interactive: true)
                 }
             }
-            .fileImporter(
-                isPresented: $showImporter,
-                allowedContentTypes: LocalImporter.supportedTypes,
-                allowsMultipleSelection: true
-            ) { result in
-                handleImport(result)
+            .sheet(isPresented: $showImporter) {
+                DocumentPicker(allowsMultipleSelection: true) { urls in
+                    showImporter = false
+                    // 等选择器完全收起再导入+弹结果，避免呈现时序冲突吞掉弹窗。
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        handlePicked(urls)
+                    }
+                } onCancel: {
+                    showImporter = false
+                }
+                .ignoresSafeArea()
             }
             .sheet(isPresented: $showStreamSheet) {
                 StreamImportSheet { title, urlString in
@@ -76,6 +83,9 @@ struct ShelfView: View {
                         return error.localizedDescription
                     }
                 }
+            }
+            .sheet(isPresented: $showSourceImport) {
+                SourceImportView(initialText: pendingSourceImportText)
             }
             .alert("导入结果", isPresented: Binding(
                 get: { importAlert != nil },
@@ -139,8 +149,7 @@ struct ShelfView: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(Yueli.ink)
                     .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(Color.white.opacity(0.75), in: Capsule())
-                    .overlay(Capsule().stroke(Yueli.border, lineWidth: 0.8))
+                    .yueliGlass(.capsule, interactive: true)
             }
             .disabled(importing)
         }
@@ -150,7 +159,8 @@ struct ShelfView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 chip("全部", selected: filter == nil) { filter = nil }
-                ForEach([MediaType.novel, .ebook, .comic, .video, .audio], id: \.self) { type in
+                // 定版分类：全部/电子书/漫画/视频/音频。小说并入电子书，不单列。
+                ForEach([MediaType.ebook, .comic, .video, .audio], id: \.self) { type in
                     chip(type.label, selected: filter == type) { filter = type }
                 }
             }
@@ -169,14 +179,14 @@ struct ShelfView: View {
                         Label("导入文件", systemImage: "doc.badge.plus")
                             .font(.subheadline.weight(.semibold))
                     }
-                    .buttonStyle(.borderedProminent).tint(Yueli.accent)
+                    .systemGlassButton(prominent: true)
                     Button {
                         showStreamSheet = true
                     } label: {
                         Label("m3u8 链接", systemImage: "link")
                             .font(.subheadline.weight(.semibold))
                     }
-                    .buttonStyle(.bordered).tint(Yueli.accent)
+                    .systemGlassButton()
                 }
                 Text("支持 EPUB / TXT / CBZ·ZIP 漫画 / MP4·MOV，文件会复制到应用内。")
                     .font(.caption).foregroundStyle(Yueli.secondary)
@@ -186,7 +196,14 @@ struct ShelfView: View {
     }
 
     private var shelfGrid: some View {
-        let visible = store.shelf.filter { filter == nil || $0.book.mediaType == filter }
+        let visible = store.shelf.filter { entry in
+            guard let filter else { return true }
+            // 电子书分类含在线小说与本地电子书，两者同属文字书。
+            if filter == .ebook {
+                return entry.book.mediaType == .ebook || entry.book.mediaType == .novel
+            }
+            return entry.book.mediaType == filter
+        }
         return Group {
             if visible.isEmpty {
                 GlassCard {
@@ -225,7 +242,7 @@ struct ShelfView: View {
         Button(action: action) {
             Text(title).font(.system(size: 13, weight: .semibold))
                 .padding(.horizontal, 14).padding(.vertical, 7)
-                .background(selected ? Yueli.accent : Color.white.opacity(0.75), in: Capsule())
+                .yueliGlass(.capsule, tint: selected ? Yueli.accent : nil, interactive: true)
                 .foregroundStyle(selected ? .white : Yueli.ink)
         }
         .buttonStyle(.plain)
@@ -233,28 +250,34 @@ struct ShelfView: View {
 
     // MARK: 导入处理
 
-    private func handleImport(_ result: Result<[URL], Error>) {
-        switch result {
-        case .failure(let error):
-            // 用户取消选择不弹错。
-            if (error as NSError).code != NSUserCancelledError {
-                importAlert = "选择文件失败：\(error.localizedDescription)"
-            }
-        case .success(let urls):
-            guard !urls.isEmpty else { return }
-            importing = true
-            Task {
-                var messages: [String] = []
-                for url in urls {
-                    do {
-                        let outcome = try await LocalImporter.importFile(at: url)
-                        insertImported(outcome.book)
-                        messages.append(outcome.message)
-                    } catch {
-                        messages.append("\(url.lastPathComponent)：\(error.localizedDescription)")
+    private func handlePicked(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        importing = true
+        Task {
+            var messages: [String] = []
+            for url in urls {
+                // 书源 JSON 误选到藏书导入时不报错丢弃：识别出来走书源添加，
+                // 结果在弹窗里说清（仍经检测勾选的正规入口在「我的-书源管理」）。
+                if let text = LocalImporter.sourceJSONText(at: url) {
+                    let parsed = AppStore.parseSourcesDetailed(fromJSON: text)
+                    if !parsed.sources.isEmpty {
+                        pendingSourceImportText = text
+                        messages.append("\(url.lastPathComponent)：识别为书源文件（\(parsed.sources.count) 个），已打开书源识别页")
+                        continue
                     }
                 }
-                importing = false
+                do {
+                    let outcome = try await LocalImporter.importFile(at: url)
+                    insertImported(outcome.book)
+                    messages.append(outcome.message)
+                } catch {
+                    messages.append("\(url.lastPathComponent)：\(error.localizedDescription)")
+                }
+            }
+            importing = false
+            if pendingSourceImportText != nil {
+                showSourceImport = true
+            } else {
                 importAlert = messages.joined(separator: "\n")
             }
         }
@@ -302,6 +325,8 @@ struct StreamImportSheet: View {
                         .font(.caption).foregroundStyle(Yueli.secondary)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(DawnBackground())
             .navigationTitle("添加 m3u8 链接")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -382,8 +407,12 @@ struct BookCell: View {
             CoverImageView(book: book)
             Text(book.title).font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Yueli.ink).lineLimit(1)
-            Text(book.author.isEmpty ? book.sourceName : book.author)
-                .font(.system(size: 11)).foregroundStyle(Yueli.secondary).lineLimit(1)
+            // 单源书单不重复源名：作者为空就只显示真实状态行，没有就整行不出现。
+            if !book.author.isEmpty {
+                Text(book.author)
+                    .font(.system(size: 11)).foregroundStyle(Yueli.secondary).lineLimit(1)
+            }
+            BookMetaLine(book: book)
         }
     }
 }

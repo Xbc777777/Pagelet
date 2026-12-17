@@ -76,6 +76,15 @@ build_jimage() {
 
   for m in "${MODS[@]}"; do
     local BASE_DIR="$SIM_BUILD/jdk/modules/$m"
+    # iOS static-libs-image only compiles modules with native libraries;
+    # pure-Java modules (java.sql, java.transaction.xa, jdk.crypto.ec,
+    # jdk.charsets, jdk.localedata, jdk.unsupported) are not produced.
+    # Their bytecode is arch-independent, so fall back to the macOS host
+    # JDK build (jdk-image) which compiles every module.
+    if [ ! -d "$BASE_DIR" ]; then
+      BASE_DIR="$OPENJDK_BUILD_ROOT/macosx-x86_64-server-release/jdk/modules/$m"
+      echo ">>> Module $m not in iOS build, using host JDK module: $BASE_DIR"
+    fi
     if [ ! -d "$BASE_DIR" ]; then
       echo "ERROR: Missing JDK module directory: $BASE_DIR" >&2
       exit 1

@@ -253,27 +253,63 @@ func minutesText(_ seconds: Double) -> String {
     return String(format: "%.1f 小时", Double(minutes) / 60)
 }
 
-// MARK: - 为你推荐（引擎未接入，如实占位）
+// MARK: - 为你推荐（启用源真随机抽 10 本，排除藏书已有）
 
 struct RecommendWidget: View {
     @EnvironmentObject var store: AppStore
     var size: HomeWidgetSize
+    @State private var books: [Book] = []
+    @State private var loading = false
+    @State private var loaded = false
 
     var body: some View {
-        let enabledCount = store.sources.filter(\.enabled).count
         VStack(alignment: .leading, spacing: 8) {
-            if enabledCount == 0 {
+            if store.sources.filter(\.enabled).isEmpty {
                 WidgetEmptyState(text: "还没有启用的书源。到「我的」添加书源后，推荐会从启用书源随机抽 10 本（排除藏书已有）。")
+            } else if loading {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("正在从启用书源随机抽书…")
+                        .font(.subheadline).foregroundStyle(Yueli.secondary)
+                }
+            } else if books.isEmpty {
+                WidgetEmptyState(text: loaded
+                    ? "这次没抽到书，书源可能需要登录或暂时连不上。"
+                    : "点刷新从启用书源随机抽 10 本。")
+                Button("抽一批") { Task { await load() } }
+                    .systemGlassButton(prominent: true)
             } else {
-                Text("已启用 \(enabledCount) 个书源")
-                    .font(.subheadline.weight(.semibold)).foregroundStyle(Yueli.ink)
-                WidgetEmptyState(text: "书源引擎尚未接入，推荐池暂不可用；接入后将从启用书源随机抽书，不会拿藏书冒充推荐。")
-            }
-            if size == .large, enabledCount > 0 {
-                Text("当前书源：\(store.currentSource?.bookSourceName ?? "未选择")")
-                    .font(.caption).foregroundStyle(Yueli.secondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .top, spacing: 12) {
+                        ForEach(books) { book in
+                            BookLink(book: book) {
+                                BookCell(book: book).frame(width: 76)
+                            }
+                        }
+                    }
+                }
+                Button {
+                    Task { await load() }
+                } label: {
+                    Label("换一批", systemImage: "shuffle")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Yueli.accent)
+                }
+                .buttonStyle(.plain)
             }
         }
+        .task {
+            if !loaded, !store.sources.filter(\.enabled).isEmpty {
+                await load()
+            }
+        }
+    }
+
+    private func load() async {
+        loading = true
+        books = await store.randomBooks(count: 10)
+        loading = false
+        loaded = true
     }
 }
 

@@ -10,13 +10,17 @@ struct BookDetailView: View {
     @State private var loading = true
     @State private var error: String?
     @State private var readerChapter: Chapter?
+    @State private var showSwitchSource = false
+    @State private var loginSource: BookSource?
+    @State private var switchedBook: Book?
 
     private var shown: Book { detail ?? book }
     private var progress: ReadingProgress? {
         store.shelf.first { $0.id == book.id }?.progress
     }
 
-    var body: some View {
+    var body: some View { content.hidesTabBar() }
+    private var content: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .top, spacing: 16) {
@@ -42,10 +46,12 @@ struct BookDetailView: View {
                         let index = min(progress?.chapterIndex ?? 0, chapters.count - 1)
                         readerChapter = chapters[index]
                     } label: {
-                        Text(progress == nil ? "开始阅读" : "继续阅读")
+                        Text(progress == nil
+                             ? (shown.mediaType == .video ? "开始播放" : "开始阅读")
+                             : (shown.mediaType == .video ? "继续播放" : "继续阅读"))
                             .frame(maxWidth: .infinity).padding(.vertical, 6)
                     }
-                    .buttonStyle(.borderedProminent).tint(Yueli.accent)
+                    .systemGlassButton(prominent: true)
                     .disabled(chapters.isEmpty)
                     Button {
                         store.toggleShelf(shown)
@@ -54,7 +60,28 @@ struct BookDetailView: View {
                               systemImage: store.isOnShelf(shown) ? "checkmark" : "bookmark")
                             .padding(.vertical, 6)
                     }
-                    .buttonStyle(.bordered).tint(Yueli.accent)
+                    .systemGlassButton()
+                }
+                HStack(spacing: 10) {
+                    Button {
+                        showSwitchSource = true
+                    } label: {
+                        Label("换源", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .systemGlassButton()
+                    if let source = store.source(for: shown), source.needsLogin {
+                        Button {
+                            loginSource = source
+                        } label: {
+                            Label("书源登录", systemImage: "person.crop.circle.badge.checkmark")
+                        }
+                        .systemGlassButton()
+                    }
+                    if let source = store.source(for: shown) {
+                        Text(source.bookSourceName)
+                            .font(.caption).foregroundStyle(Yueli.secondary).lineLimit(1)
+                    }
+                    Spacer()
                 }
                 if let error {
                     GlassCard { Text(error).font(.subheadline).foregroundStyle(Yueli.secondary).padding(16) }
@@ -74,7 +101,30 @@ struct BookDetailView: View {
         .background(DawnBackground())
         .navigationTitle("书籍详情")
         .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(isPresented: Binding(get: { readerChapter != nil }, set: { if !$0 { readerChapter = nil } })) { if let chapter = readerChapter { ReaderView(book: shown, chapters: chapters, startIndex: chapter.index) } }
+        .navigationDestination(isPresented: Binding(get: { readerChapter != nil }, set: { if !$0 { readerChapter = nil } })) {
+            if let chapter = readerChapter {
+                switch shown.mediaType {
+                case .comic:
+                    OnlineComicView(book: shown, chapters: chapters, startIndex: chapter.index)
+                case .video:
+                    OnlineVideoView(book: shown, chapters: chapters, startIndex: chapter.index)
+                default:
+                    ReaderView(book: shown, chapters: chapters, startIndex: chapter.index)
+                }
+            }
+        }
+        .navigationDestination(isPresented: Binding(get: { switchedBook != nil }, set: { if !$0 { switchedBook = nil } })) {
+            if let switchedBook { BookDetailView(book: switchedBook) }
+        }
+        .sheet(isPresented: $showSwitchSource) {
+            SwitchSourceView(book: shown) { picked in
+                switchedBook = picked
+            }
+            .glassSheet()
+        }
+        .sheet(item: $loginSource) { source in
+            SourceLoginView(source: source).glassSheet()
+        }
         .task { await load() }
     }
 

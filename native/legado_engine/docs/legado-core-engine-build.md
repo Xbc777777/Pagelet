@@ -48,8 +48,7 @@ bash OpenJdkMobile/scripts/setup_toolchain.sh
      bash configure \
        --with-conf-name=macosx-x86_64-server-release \
        --with-boot-jdk="$HOME/.local/legado-toolchain/jdk26/Contents/Home" \
-       --disable-warnings-as-errors \
-       --enable-headless-only
+       --disable-warnings-as-errors
    PATH="$HOME/.local/legado-toolchain/tools/bin:$PATH" \
      make CONF=macosx-x86_64-server-release JOBS="$(sysctl -n hw.ncpu)" jdk-image
    ```

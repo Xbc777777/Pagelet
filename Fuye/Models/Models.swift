@@ -13,6 +13,20 @@ enum MediaType: String, Codable, CaseIterable {
     }
 }
 
+/// 书源最近一次检测结果。只记真实检测跑出来的结论，没检测过就是 unknown，
+/// UI 不显示状态点、不编造可用性。
+enum SourceCheckStatus: String, Codable {
+    case unknown, ok, partial, failed
+    var label: String {
+        switch self {
+        case .unknown: return "未检测"
+        case .ok: return "可用"
+        case .partial: return "部分可用"
+        case .failed: return "不可用"
+        }
+    }
+}
+
 struct BookSource: Identifiable, Codable, Hashable {
     var id: String { bookSourceUrl }
     var bookSourceName: String
@@ -20,15 +34,82 @@ struct BookSource: Identifiable, Codable, Hashable {
     var bookSourceType: Int = 0
     var enabled: Bool = true
     var rawJSON: String = ""
+    /// bookSourceGroup，管理页/选源抽屉按组分区；无分组为空。
+    var group: String = ""
+    /// loginUrl 非空 = 需要登录，管理页给登录入口。
+    var loginUrl: String = ""
+    var searchUrl: String = ""
+    var exploreUrl: String = ""
+    /// enabledExplore：关掉发现的源不进发现选源抽屉。
+    var enabledExplore: Bool = true
+    var customOrder: Int = 0
+    var lastCheckStatus: SourceCheckStatus = .unknown
+    var lastCheckLatencyMs: Int?
+    var lastCheckMessage: String?
+    var lastCheckAt: Date?
 
+    var needsLogin: Bool { !loginUrl.trimmingCharacters(in: .whitespaces).isEmpty }
+    var hasSearch: Bool { !searchUrl.trimmingCharacters(in: .whitespaces).isEmpty }
+    var hasExplore: Bool { enabledExplore && !exploreUrl.trimmingCharacters(in: .whitespaces).isEmpty }
+    /// 聚合源特征：发现分类里带大量功能入口的源靠规则判断不靠名字猜，
+    /// 这里只认显式标记——分组或名称含「聚合」。
+    var isAggregate: Bool { group.contains("聚合") || bookSourceName.contains("聚合") }
+
+    /// 类型识别：优先 bookSourceType（1 音频/2 漫画/3 电子书/4 视频），
+    /// 缺失时按规则特征推断（正文取 img→漫画，含 m3u8/mp4→视频，
+    /// 含 mp3/m4a→音频，再看名称/分组关键词），与 Flutter 版一致。
     var mediaType: MediaType {
         switch bookSourceType {
         case 1: return .audio
         case 2: return .comic
         case 3: return .ebook
         case 4: return .video
-        default: return .novel
+        default: break
         }
+        let raw = rawJSON.lowercased()
+        if raw.contains("m3u8") || raw.contains(".mp4") || raw.contains("video") && raw.contains("play") {
+            return .video
+        }
+        if raw.contains(".mp3") || raw.contains(".m4a") || raw.contains("audio") && raw.contains("play") {
+            return .audio
+        }
+        // 正文规则直接抓图片 = 漫画源的典型特征。
+        if raw.contains("\"rulecontent\"") && (raw.contains("img") || raw.contains("image")) {
+            return .comic
+        }
+        let hint = bookSourceName + group
+        if hint.contains("漫画") || hint.contains("漫畫") { return .comic }
+        if hint.contains("视频") || hint.contains("影視") || hint.contains("影视") { return .video }
+        if hint.contains("听书") || hint.contains("音频") || hint.contains("有声") { return .audio }
+        return .novel
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case bookSourceName, bookSourceUrl, bookSourceType, enabled, rawJSON
+        case group, loginUrl, searchUrl, exploreUrl, enabledExplore, customOrder
+        case lastCheckStatus, lastCheckLatencyMs, lastCheckMessage, lastCheckAt
+    }
+}
+
+extension BookSource {
+    // 容错解码：旧版本持久化的书源缺新字段时用默认值，不整批丢失。
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        bookSourceName = try c.decodeIfPresent(String.self, forKey: .bookSourceName) ?? ""
+        bookSourceUrl = try c.decodeIfPresent(String.self, forKey: .bookSourceUrl) ?? ""
+        bookSourceType = try c.decodeIfPresent(Int.self, forKey: .bookSourceType) ?? 0
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        rawJSON = try c.decodeIfPresent(String.self, forKey: .rawJSON) ?? ""
+        group = try c.decodeIfPresent(String.self, forKey: .group) ?? ""
+        loginUrl = try c.decodeIfPresent(String.self, forKey: .loginUrl) ?? ""
+        searchUrl = try c.decodeIfPresent(String.self, forKey: .searchUrl) ?? ""
+        exploreUrl = try c.decodeIfPresent(String.self, forKey: .exploreUrl) ?? ""
+        enabledExplore = try c.decodeIfPresent(Bool.self, forKey: .enabledExplore) ?? true
+        customOrder = try c.decodeIfPresent(Int.self, forKey: .customOrder) ?? 0
+        lastCheckStatus = try c.decodeIfPresent(SourceCheckStatus.self, forKey: .lastCheckStatus) ?? .unknown
+        lastCheckLatencyMs = try c.decodeIfPresent(Int.self, forKey: .lastCheckLatencyMs)
+        lastCheckMessage = try c.decodeIfPresent(String.self, forKey: .lastCheckMessage)
+        lastCheckAt = try c.decodeIfPresent(Date.self, forKey: .lastCheckAt)
     }
 }
 
@@ -56,9 +137,11 @@ struct Chapter: Identifiable, Codable, Hashable {
 }
 
 struct DiscoverCategory: Identifiable, Hashable {
-    var id: String { url }
+    var id: String { url + "|" + name }
     var name: String
     var url: String
+    /// 聚合分类分组：★常用 / 频道与功能 / 榜单 / 题材（见 AppStore.classifyCategory）。
+    var group: String = "题材"
 }
 
 /// 阅读进度：打开过就进接着读，不设读一半门槛。
@@ -79,15 +162,49 @@ struct ShelfEntry: Identifiable, Codable, Hashable {
 }
 
 /// 书源检测配置（默认只测搜索、8 并发、10 秒，与 Flutter 版一致）。
+/// 六个检测项：域名 / 搜索 / 发现 / 详情 / 目录 / 正文，配置页可调。
 struct SourceCheckConfig: Codable, Hashable {
     var keyword: String = "斗破苍穹"
     var timeoutSeconds: Double = 10
     var concurrency: Int = 8
+    var checkDomain: Bool = false
     var checkSearch: Bool = true
     var checkDiscover: Bool = false
     var checkInfo: Bool = false
     var checkToc: Bool = false
     var checkContent: Bool = false
+
+    var enabledSteps: [String] {
+        var steps: [String] = []
+        if checkDomain { steps.append("域名") }
+        if checkSearch { steps.append("搜索") }
+        if checkDiscover { steps.append("发现") }
+        if checkInfo { steps.append("详情") }
+        if checkToc { steps.append("目录") }
+        if checkContent { steps.append("正文") }
+        return steps
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case keyword, timeoutSeconds, concurrency
+        case checkDomain, checkSearch, checkDiscover, checkInfo, checkToc, checkContent
+    }
+}
+
+extension SourceCheckConfig {
+    // 容错解码：旧配置缺 checkDomain 时回退默认，不整份重置用户设置。
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        keyword = try c.decodeIfPresent(String.self, forKey: .keyword) ?? "斗破苍穹"
+        timeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .timeoutSeconds) ?? 10
+        concurrency = try c.decodeIfPresent(Int.self, forKey: .concurrency) ?? 8
+        checkDomain = try c.decodeIfPresent(Bool.self, forKey: .checkDomain) ?? false
+        checkSearch = try c.decodeIfPresent(Bool.self, forKey: .checkSearch) ?? true
+        checkDiscover = try c.decodeIfPresent(Bool.self, forKey: .checkDiscover) ?? false
+        checkInfo = try c.decodeIfPresent(Bool.self, forKey: .checkInfo) ?? false
+        checkToc = try c.decodeIfPresent(Bool.self, forKey: .checkToc) ?? false
+        checkContent = try c.decodeIfPresent(Bool.self, forKey: .checkContent) ?? false
+    }
 }
 
 /// 三档阅读感：日常 / 睡前 / 精读，手动改参数变自定义。

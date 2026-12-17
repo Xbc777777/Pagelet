@@ -47,18 +47,19 @@ struct ReaderView: View {
     private var nightOverride: Bool { settings.night && !pack.isDark }
     private var effectiveDark: Bool { settings.night || pack.isDark }
     private var paperColor: Color {
-        nightOverride ? Color(red: 0.08, green: 0.09, blue: 0.10) : pack.paper
+        nightOverride ? Color(.systemBackground) : Yueli.paper
     }
     private var inkColor: Color {
-        nightOverride ? Color(red: 0.82, green: 0.80, blue: 0.75) : pack.ink
+        nightOverride ? Color.primary : Yueli.ink
     }
     private var secondaryColor: Color {
-        nightOverride ? Color(red: 0.62, green: 0.60, blue: 0.56) : pack.secondary
+        nightOverride ? Color.secondary : Yueli.secondary
     }
-    private var accentColor: Color { pack.accent }
+    private var accentColor: Color { .accentColor }
     private var lineHeight: CGFloat { CGFloat(settings.fontSize) + CGFloat(settings.lineSpacing) }
 
-    var body: some View {
+    var body: some View { content.hidesTabBar() }
+    private var content: some View {
         GeometryReader { geo in
             ZStack {
                 if nightOverride {
@@ -85,11 +86,11 @@ struct ReaderView: View {
         .preferredColorScheme(effectiveDark ? .dark : .light)
         .navigationBarBackButtonHidden(showChrome)
         .toolbar(showChrome ? .visible : .hidden, for: .navigationBar)
-        .sheet(isPresented: $showSettings) { settingsSheet }
+        .sheet(isPresented: $showSettings) { settingsSheet.glassSheet() }
         .sheet(item: $selectedParagraph) { paragraph in
             paragraphCommentsSheet(paragraph)
         }
-        .sheet(isPresented: $showAllChapterComments) { allChapterCommentsSheet }
+        .sheet(isPresented: $showAllChapterComments) { allChapterCommentsSheet.glassSheet() }
     }
 
     // MARK: 评论数据（只取真实有效条目）
@@ -124,7 +125,7 @@ struct ReaderView: View {
                 Text(error).font(.subheadline).foregroundStyle(secondaryColor)
                     .multilineTextAlignment(.center).padding(.horizontal, 32)
                 Button("重试") { Task { await loadChapter(restorePage: false) } }
-                    .buttonStyle(.borderedProminent).tint(accentColor)
+                    .systemGlassButton(prominent: true)
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if settings.pageMode == 2 {
             scrollContent
@@ -361,7 +362,7 @@ struct ReaderView: View {
                 .fill(accentColor.opacity(0.06)))
         .overlay(
             RoundedRectangle(cornerRadius: pack.cornerRadius, style: .continuous)
-                .stroke(pack.border, lineWidth: 0.8))
+                .stroke(Yueli.border, lineWidth: 0.8))
     }
 
     private func commentRow(_ entry: CommentEntry, isAuthorNote: Bool,

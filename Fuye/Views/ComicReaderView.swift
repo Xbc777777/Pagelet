@@ -198,7 +198,8 @@ struct ComicReaderView: View {
     private var pageCount: Int { record.pageFiles.count }
     private var backdrop: Color { Color(red: 0.07, green: 0.065, blue: 0.06) }
 
-    var body: some View {
+    var body: some View { content.hidesTabBar() }
+    private var content: some View {
         ZStack {
             backdrop.ignoresSafeArea()
             if pageCount == 0 {

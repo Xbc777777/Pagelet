@@ -69,7 +69,7 @@ struct RoutePickerView: UIViewRepresentable {
     func makeUIView(context: Context) -> AVRoutePickerView {
         let picker = AVRoutePickerView()
         picker.tintColor = .white
-        picker.activeTintColor = UIColor(red: 0.18, green: 0.62, blue: 0.48, alpha: 1)
+        picker.activeTintColor = .tintColor
         return picker
     }
 
@@ -216,7 +216,8 @@ struct VideoPlayerView: View {
     var book: Book
     var record: LocalBookRecord
 
-    var body: some View {
+    var body: some View { content.hidesTabBar() }
+    private var content: some View {
         Group {
             if let url = record.playbackURL {
                 VideoPlayerContent(book: book, record: record, url: url)

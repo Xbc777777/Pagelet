@@ -1211,15 +1211,57 @@ enum LocalImporter {
         var message: String
     }
 
-    static func importFile(at url: URL) async throws -> ImportOutcome {
+    /// 若文件是书源 JSON（.json/.txt 且含 bookSourceName），返回其文本；
+    /// 藏书导入误选书源文件时靠它转到书源识别页，不直接报错丢弃。
+    static func sourceJSONText(at url: URL) -> String? {
         let ext = url.pathExtension.lowercased()
-        let supported = ["epub", "txt", "cbz", "zip", "mp4", "mov", "m4v"]
-        guard supported.contains(ext) else {
-            throw LocalImportError.unsupported(
-                "不支持 .\(ext.isEmpty ? "未知" : ext) 文件，可导入 EPUB / TXT / CBZ / ZIP 漫画 / MP4 / MOV，m3u8 请用链接导入")
-        }
+        guard ["json", "txt", ""].contains(ext) else { return nil }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url), data.count < 50_000_000,
+              let text = TextDecoding.decode(data),
+              text.contains("bookSourceName"), text.contains("bookSourceUrl")
+        else { return nil }
+        return text
+    }
+
+    /// 扩展名不可靠时按文件头判定：微信/网盘转存常丢扩展名或改名。
+    /// zip 魔数→epub/cbz 交给压缩包分支再分；ftyp→mp4；纯文本→txt。
+    static func sniffExtension(at url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let head = try? handle.read(upToCount: 16), head.count >= 4 else { return nil }
+        let bytes = [UInt8](head)
+        if bytes[0] == 0x50, bytes[1] == 0x4B { return "zip" } // PK..
+        if head.count >= 8, String(data: head.subdata(in: 4..<8), encoding: .ascii) == "ftyp" {
+            return "mp4"
+        }
+        if bytes[0] == 0x25, bytes[1] == 0x50, bytes[2] == 0x44, bytes[3] == 0x46 {
+            return "pdf"
+        }
+        return nil
+    }
+
+    static func importFile(at url: URL) async throws -> ImportOutcome {
+        var ext = url.pathExtension.lowercased()
+        let supported = ["epub", "txt", "cbz", "zip", "mp4", "mov", "m4v"]
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        if !supported.contains(ext) {
+            if let sniffed = sniffExtension(at: url) {
+                if sniffed == "pdf" {
+                    throw LocalImportError.unsupported("暂不支持 PDF，可导入 EPUB / TXT / CBZ / ZIP 漫画 / MP4 / MOV")
+                }
+                ext = sniffed
+            } else if let data = try? Data(contentsOf: url), data.count < 100_000_000,
+                      TextDecoding.decode(data) != nil {
+                // 无扩展名/未知扩展名的纯文本按 TXT 试导入，解析不出会如实报错。
+                ext = "txt"
+            } else {
+                throw LocalImportError.unsupported(
+                    "不支持 .\(ext.isEmpty ? "未知" : ext) 文件，可导入 EPUB / TXT / CBZ / ZIP 漫画 / MP4 / MOV，m3u8 请用链接导入")
+            }
+        }
 
         var fileSize: Int64 = 0
         if let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
@@ -1599,7 +1641,8 @@ struct LocalBookDetailView: View {
         store.shelf.first { $0.id == book.id }?.progress
     }
 
-    var body: some View {
+    var body: some View { content.hidesTabBar() }
+    private var content: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .top, spacing: 16) {
@@ -1851,7 +1894,8 @@ struct LocalTextReaderView: View {
             .filter { !$0.isEmpty && !$0.hasPrefix(localImageMarkerPrefix) }
     }
 
-    var body: some View {
+    var body: some View { content.hidesTabBar() }
+    private var content: some View {
         GeometryReader { geo in
             ZStack {
                 paperColor.ignoresSafeArea()
