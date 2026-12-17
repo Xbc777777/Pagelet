@@ -63,7 +63,7 @@ shelf.insert(ShelfEntry(book: book, progress: progress), at: 0)
 
 var continueReading: ShelfEntry? {
 shelf.filter { $0.progress != nil}
-.max { ($0.progress?.lastReadAt??.distantPast) < ($1.progress?.lastReadAt??.distantPast)}
+.max { ($0.progress?.lastReadAt ?? Date.distantPast) < ($1.progress?.lastReadAt ?? Date.distantPast) }
 }
 
 // MARK: - 书源导入识别

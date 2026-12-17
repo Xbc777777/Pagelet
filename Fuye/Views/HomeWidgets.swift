@@ -639,7 +639,7 @@ struct FootprintWidget: View {
     var body: some View {
         let entries = store.shelf
             .filter { $0.progress != nil }
-            .sorted { ($0.progress?.lastReadAt ?? .distantPast) > ($1.progress?.lastReadAt ?? .distantPast) }
+            .sorted { ($0.progress?.lastReadAt ?? Date.distantPast) > ($1.progress?.lastReadAt ?? Date.distantPast) }
         if entries.isEmpty {
             WidgetEmptyState(text: "还没有阅读足迹。打开任意一本书，足迹会出现在这里。")
         } else {

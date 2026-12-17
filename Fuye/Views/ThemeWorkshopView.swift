@@ -63,7 +63,7 @@ struct ThemeWorkshopView: View {
         }
         .fileImporter(isPresented: $showFileImporter,
                       allowedContentTypes: [.json, .plainText]) { result in
-            handleFileImport(result)
+            handleFileImport(result.map { (url: URL) -> [URL] in [url] })
         }
     }
 

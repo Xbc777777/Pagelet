@@ -74,9 +74,7 @@ struct BookDetailView: View {
         .background(DawnBackground())
         .navigationTitle("书籍详情")
         .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(item: $readerChapter) { chapter in
-            ReaderView(book: shown, chapters: chapters, startIndex: chapter.index)
-        }
+        .navigationDestination(isPresented: Binding(get: { readerChapter != nil }, set: { if !$0 { readerChapter = nil } })) { if let chapter = readerChapter { ReaderView(book: shown, chapters: chapters, startIndex: chapter.index) } }
         .task { await load() }
     }
 

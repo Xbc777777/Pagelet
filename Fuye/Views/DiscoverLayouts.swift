@@ -1026,9 +1026,7 @@ struct StreamLayout: View {
             .padding(.top, 78)
             .padding(.bottom, 110)
         }
-        .navigationDestination(item: $danmakuBook) { book in
-            BookDetailView(book: book)
-        }
+        .navigationDestination(isPresented: Binding(get: { danmakuBook != nil }, set: { if !$0 { danmakuBook = nil } })) { if let book = danmakuBook { BookDetailView(book: book) } }
     }
 
     private var ribbonArea: some View {
@@ -1391,9 +1389,7 @@ struct TarotLayout: View {
             }
         }
         .ignoresSafeArea(edges: .bottom)
-        .navigationDestination(item: $detailBook) { book in
-            BookDetailView(book: book)
-        }
+        .navigationDestination(isPresented: Binding(get: { detailBook != nil }, set: { if !$0 { detailBook = nil } })) { if let book = detailBook { BookDetailView(book: book) } }
         .onChange(of: store.selectedCategory?.id) { _ in index = 0 }
         .onChange(of: books.count) { count in
             if index >= count { index = max(0, count - 1) }

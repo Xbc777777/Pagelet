@@ -573,8 +573,8 @@ enum TXTParser {
             let title: String
             if let currentTitle {
                 title = currentTitle
-            } else if let pendingVolume {
-                title = pendingVolume
+            } else if let volume = pendingVolume {
+                title = volume
                 pendingVolume = nil
             } else {
                 title = "开篇"
@@ -813,7 +813,7 @@ enum EPUBParser {
         for item in opf.manifest.values where item.properties.contains("nav") {
             let path = resolve(baseDirectory: opfDirectory, href: item.href)
             guard let entry = zip.entry(named: path),
-                  let html = try? zip.text(for: entry), let html else { continue }
+                  let html = (try? zip.text(for: entry)) ?? nil else { continue }
             let base = directory(of: path)
             for (href, title) in XHTMLConverter.anchors(in: html) {
                 let resolved = resolve(baseDirectory: base, href: href)
@@ -828,7 +828,7 @@ enum EPUBParser {
         if let ncxItem {
             let path = resolve(baseDirectory: opfDirectory, href: ncxItem.href)
             if let entry = zip.entry(named: path),
-               let text = try? zip.text(for: entry), let text {
+               let text = (try? zip.text(for: entry)) ?? nil {
                 let parser = NCXXMLParser()
                 parser.parse(text)
                 let base = directory(of: path)
