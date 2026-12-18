@@ -1,6 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
+import WebKit
 
 // MARK: - 小徽标（类型 / 分组 / 需登录 / 能力）
 
@@ -52,6 +53,13 @@ extension BookSource {
 // MARK: - 导入识别页
 
 /// 书源导入识别页：链接 / JSON 粘贴 / 剪贴板 / 文件 → 解析 → 并发检测 → 勾选后添加，不直接入库。
+///
+/// 几百源不卡的四件事：
+/// 1. 解析/读文件在后台任务做（parseSourcesAsync / detached 读文件），主线程只接结果；
+/// 2. 列表 LazyVStack 懒加载，只建可见行；行视图 Equatable，未变的行不重绘；
+/// 3. 检测结果攒批刷新（约每 0.3 秒或 24 条整表赋值一次），不再每条结果全表重绘；
+/// 4. 已选/可用计数随批维护，不在每次渲染时 filter 全表。
+/// 操作区（全选/全不选/只选可用/重新检测/添加）吸顶在列表前面，滚多远都能操作。
 struct SourceImportView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) private var dismiss
@@ -63,7 +71,7 @@ struct SourceImportView: View {
         case done(SourceCheckStatus, Int, String) // 状态 / 延迟 / 摘要
     }
 
-    struct Item: Identifiable {
+    struct Item: Identifiable, Equatable {
         var id: String { source.bookSourceUrl }
         var source: BookSource
         var alreadyAdded: Bool
@@ -79,16 +87,31 @@ struct SourceImportView: View {
     @State private var duplicateCount = 0
     @State private var updateExisting = false
     @State private var probing = false
+    @State private var parsing = false
     @State private var message: String?
     @State private var showFilePicker = false
     @State private var fetchingLink = false
     @State private var probeTask: Task<Void, Never>?
+    /// 随批维护的计数，渲染时直接读，不 filter 全表。
+    @State private var checkedCount = 0
+    @State private var usableCount = 0
+    @State private var probedCount = 0
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if items.isEmpty { entrySection } else { previewSection }
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    if items.isEmpty {
+                        entrySection
+                    } else {
+                        previewHeader
+                        ForEach(items) { item in
+                            ImportItemRow(item: item, updateExisting: updateExisting) {
+                                toggle(item.id)
+                            }
+                            .equatable()
+                        }
+                    }
                     if let message {
                         Text(message).font(.subheadline).foregroundStyle(Yueli.secondary)
                     }
@@ -96,6 +119,9 @@ struct SourceImportView: View {
                 .padding(18).padding(.bottom, 40)
             }
             .background(DawnBackground())
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if !items.isEmpty { actionBar }
+            }
             .navigationTitle("识别书源")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -113,10 +139,100 @@ struct SourceImportView: View {
                 .ignoresSafeArea()
             }
             .task {
-                if let initialText, items.isEmpty {
+                if let initialText, items.isEmpty, !parsing {
                     beginPreview(initialText)
                 }
             }
+            .onDisappear { probeTask?.cancel() }
+        }
+    }
+
+    // MARK: 顶部操作区（列表前面，吸顶）
+
+    private var actionBar: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("识别到 \(items.count) 个 · 已选 \(checkedCount) · 可用/部分可用 \(usableCount)")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Spacer()
+                Button("返回") {
+                    probeTask?.cancel()
+                    probing = false
+                    items = []
+                    message = nil
+                }
+                .font(.subheadline)
+            }
+            if probing {
+                HStack(spacing: 8) {
+                    ProgressView(value: Double(probedCount),
+                                 total: Double(max(items.count, 1)))
+                        .tint(Yueli.accent)
+                    Text("检测中 \(probedCount)/\(items.count)")
+                        .font(.caption).foregroundStyle(Yueli.secondary)
+                        .fixedSize()
+                    Button("停止") { probeTask?.cancel(); probing = false }
+                        .font(.caption.weight(.semibold))
+                }
+            }
+            HStack(spacing: 8) {
+                actionChip("全选") { setChecked { !$0.alreadyAdded || updateExisting } }
+                actionChip("全不选") { setChecked { _ in false } }
+                actionChip("只选可用") {
+                    setChecked { item in
+                        guard !item.alreadyAdded || updateExisting else { return false }
+                        if case .done(let status, _, _) = item.state {
+                            return status == .ok || status == .partial
+                        }
+                        return false
+                    }
+                }
+                actionChip("重新检测") { startProbe() }
+                    .disabled(probing)
+                Spacer()
+            }
+            HStack(spacing: 10) {
+                Button("全部添加") {
+                    add(items.filter { !$0.alreadyAdded || updateExisting })
+                }
+                .systemGlassButton()
+                Button("添加所选（\(checkedCount)）") {
+                    add(items.filter(\.checked))
+                }
+                .systemGlassButton(prominent: true)
+                .disabled(checkedCount == 0)
+                Spacer()
+            }
+        }
+        .padding(.horizontal, 18).padding(.vertical, 12)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Yueli.border).frame(height: 0.5)
+        }
+    }
+
+    private func actionChip(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .font(.system(size: 13, weight: .semibold))
+            .padding(.horizontal, 13).padding(.vertical, 7)
+            .yueliGlass(.capsule, interactive: true)
+            .foregroundStyle(Yueli.ink)
+            .buttonStyle(.plain)
+    }
+
+    private var previewHeader: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if invalidCount > 0 || duplicateCount > 0 {
+                Text("跳过 \(invalidCount) 条无效条目（缺书源名/地址）\(duplicateCount > 0 ? "，文件内重复 \(duplicateCount) 条" : "")")
+                    .font(.footnote).foregroundStyle(Yueli.secondary)
+            }
+            if items.contains(where: \.alreadyAdded) {
+                Toggle("已存在的书源覆盖更新（保留启用状态）", isOn: $updateExisting)
+                    .font(.subheadline).tint(Yueli.accent)
+            }
+            Text("检测完成且可用的会自动勾选（手动改过的不会被覆盖）；操作按钮在顶部，列表可直接滚动。")
+                .font(.footnote).foregroundStyle(Yueli.secondary)
         }
     }
 
@@ -124,6 +240,12 @@ struct SourceImportView: View {
 
     private var entrySection: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if parsing {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("正在解析书源…").font(.subheadline).foregroundStyle(Yueli.secondary)
+                }
+            }
             GlassCard {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("文件导入").font(.headline)
@@ -136,6 +258,7 @@ struct SourceImportView: View {
                             .frame(maxWidth: .infinity).padding(.vertical, 6)
                     }
                     .systemGlassButton(prominent: true)
+                    .disabled(parsing)
                 }.padding(16)
             }
             GlassCard {
@@ -149,7 +272,8 @@ struct SourceImportView: View {
                             .keyboardType(.URL)
                         Button(fetchingLink ? "拉取中" : "识别") { Task { await fetchLink() } }
                             .systemGlassButton(prominent: true)
-                            .disabled(fetchingLink || linkText.trimmingCharacters(in: .whitespaces).isEmpty)
+                            .disabled(fetchingLink || parsing
+                                      || linkText.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                 }.padding(16)
             }
@@ -170,9 +294,10 @@ struct SourceImportView: View {
                     TextEditor(text: $inputText)
                         .frame(height: 140)
                         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Yueli.border))
-                    Button("识别") { beginPreview(inputText) }
+                    Button(parsing ? "解析中…" : "识别") { beginPreview(inputText) }
                         .systemGlassButton(prominent: true)
-                        .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(parsing
+                                  || inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }.padding(16)
             }
             Text("导入先进入识别页检测，由你勾选后再添加，不会直接入库。检测项在「书源管理-检测设置」里调。")
@@ -181,34 +306,49 @@ struct SourceImportView: View {
     }
 
     private func readFiles(_ urls: [URL]) {
-        var texts: [String] = []
-        var failures: [String] = []
-        for url in urls {
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            if let data = try? Data(contentsOf: url),
-               let text = TextDecoding.decode(data), !text.isEmpty {
-                texts.append(text)
-            } else {
-                failures.append(url.lastPathComponent)
+        guard !urls.isEmpty, !parsing else { return }
+        parsing = true
+        message = nil
+        Task {
+            // 读文件 + 解析都在后台：几百源的 JSON 可达数 MB，主线程读会冻住界面。
+            let outcome = await Task.detached(priority: .userInitiated) {
+                () -> (AppStore.ParsedSources, [String]) in
+                var merged = AppStore.ParsedSources()
+                var failures: [String] = []
+                var seen = Set<String>()
+                for url in urls {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    guard let data = try? Data(contentsOf: url),
+                          let text = TextDecoding.decode(data), !text.isEmpty else {
+                        failures.append(url.lastPathComponent)
+                        continue
+                    }
+                    let parsed = AppStore.parseSourcesDetailed(fromJSON: text)
+                    merged.invalidCount += parsed.invalidCount
+                    merged.duplicateCount += parsed.duplicateCount
+                    for source in parsed.sources {
+                        if seen.contains(source.bookSourceUrl) {
+                            merged.duplicateCount += 1
+                        } else {
+                            seen.insert(source.bookSourceUrl)
+                            merged.sources.append(source)
+                        }
+                    }
+                }
+                return (merged, failures)
+            }.value
+            parsing = false
+            let (parsed, failures) = outcome
+            guard !parsed.sources.isEmpty else {
+                message = failures.isEmpty
+                    ? "没有识别到书源，请确认是 Legado 3.0 书源 JSON（单个或数组）"
+                    : "文件读取失败（\(failures.joined(separator: "、"))），请确认是书源 JSON 文件"
+                return
             }
-        }
-        if texts.isEmpty {
-            message = "文件读取失败（\(failures.joined(separator: "、"))），请确认是书源 JSON 文件"
-            return
-        }
-        // 多个文件合并识别：各自解析后拼数组文本统一走识别+检测。
-        if texts.count == 1 {
-            beginPreview(texts[0])
-        } else {
-            var all: [BookSource] = []
-            var invalid = 0
-            for text in texts {
-                let parsed = AppStore.parseSourcesDetailed(fromJSON: text)
-                all.append(contentsOf: parsed.sources)
-                invalid += parsed.invalidCount
-            }
-            beginPreview(sources: all, invalid: invalid + failures.count, duplicates: 0)
+            beginPreview(sources: parsed.sources,
+                         invalid: parsed.invalidCount + failures.count,
+                         duplicates: parsed.duplicateCount)
         }
     }
 
@@ -230,7 +370,7 @@ struct SourceImportView: View {
             request.timeoutInterval = 20
             request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
                              forHTTPHeaderField: "User-Agent")
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await URLSession.sourceSites.sourceData(for: request)
             if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
                 message = "链接拉取失败：HTTP \(http.statusCode)"
                 return
@@ -246,194 +386,201 @@ struct SourceImportView: View {
 
     // MARK: 识别预览 + 检测
 
-    private var previewSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            let checked = items.filter(\.checked).count
-            let usable = items.filter {
-                if case .done(.ok, _, _) = $0.state { return true }
-                if case .done(.partial, _, _) = $0.state { return true }
-                return false
-            }.count
-            Text("识别到 \(items.count) 个 · 已选 \(checked) 个 · 可用/部分可用 \(usable) 个")
-                .font(.subheadline.weight(.semibold))
-            if invalidCount > 0 || duplicateCount > 0 {
-                Text("跳过 \(invalidCount) 条无效条目（缺书源名/地址）\(duplicateCount > 0 ? "，文件内重复 \(duplicateCount) 条" : "")")
-                    .font(.footnote).foregroundStyle(Yueli.secondary)
-            }
-            if items.contains(where: \.alreadyAdded) {
-                Toggle("已存在的书源覆盖更新（保留启用状态）", isOn: $updateExisting)
-                    .font(.subheadline).tint(Yueli.accent)
-            }
-            if probing {
-                HStack(spacing: 8) {
-                    ProgressView()
-                    Text("正在检测…").font(.subheadline).foregroundStyle(Yueli.secondary)
-                    Spacer()
-                    Button("停止检测") { probeTask?.cancel(); probing = false }
-                        .font(.subheadline)
-                }
-            }
-            ForEach($items) { $item in
-                GlassCard {
-                    HStack(spacing: 12) {
-                        Button {
-                            guard !item.alreadyAdded || updateExisting else { return }
-                            item.checked.toggle()
-                            item.touched = true
-                        } label: {
-                            Image(systemName: item.alreadyAdded && !updateExisting
-                                  ? "checkmark.circle.fill"
-                                  : item.checked ? "checkmark.square.fill" : "square")
-                                .font(.system(size: 20))
-                                .foregroundStyle(item.alreadyAdded && !updateExisting
-                                                 ? Yueli.secondary : Yueli.accent)
-                        }.buttonStyle(.plain)
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                Text(item.source.bookSourceName)
-                                    .font(.system(size: 15, weight: .semibold)).lineLimit(1)
-                                if item.alreadyAdded {
-                                    Text(updateExisting ? "已添加·将更新" : "已添加")
-                                        .font(.caption2).foregroundStyle(Yueli.secondary)
-                                }
-                            }
-                            item.source.badges
-                            Text(stateText(item.state)).font(.caption)
-                                .foregroundStyle(stateColor(item.state)).lineLimit(3)
-                        }
-                        Spacer()
-                    }.padding(14)
-                }
-            }
-            HStack(spacing: 10) {
-                Button("全选") { setChecked { !$0.alreadyAdded || updateExisting } }
-                Button("全不选") { setChecked { _ in false } }
-                Button("只选可用") {
-                    setChecked { item in
-                        guard !item.alreadyAdded || updateExisting else { return false }
-                        if case .done(let status, _, _) = item.state {
-                            return status == .ok || status == .partial
-                        }
-                        return false
-                    }
-                }
-                Spacer()
-                Button("重新检测") { startProbe() }.disabled(probing)
-            }.font(.subheadline)
-            HStack(spacing: 10) {
-                Button("全部添加") {
-                    add(items.filter { !$0.alreadyAdded || updateExisting }.map(\.source))
-                }
-                .systemGlassButton()
-                Button("添加所选（\(checked)）") { add(items.filter(\.checked).map(\.source)) }
-                    .systemGlassButton(prominent: true)
-                    .disabled(checked == 0)
-            }
-            Button("返回重新导入") {
-                probeTask?.cancel()
-                items = []
-                message = nil
-            }.font(.subheadline)
-        }
+    private func toggle(_ id: String) {
+        guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+        guard !items[i].alreadyAdded || updateExisting else { return }
+        items[i].checked.toggle()
+        items[i].touched = true
+        checkedCount += items[i].checked ? 1 : -1
     }
 
     private func setChecked(_ rule: (Item) -> Bool) {
-        for i in items.indices {
-            items[i].checked = rule(items[i])
-            items[i].touched = true
+        var next = items
+        var count = 0
+        for i in next.indices {
+            next[i].checked = rule(next[i])
+            next[i].touched = true
+            if next[i].checked { count += 1 }
         }
-    }
-
-    private func stateText(_ state: ProbeState) -> String {
-        switch state {
-        case .pending: return "待检测"
-        case .probing: return "检测中…"
-        case .done(_, _, let summary): return summary
-        }
-    }
-
-    private func stateColor(_ state: ProbeState) -> Color {
-        switch state {
-        case .done(.ok, _, _): return Yueli.accent
-        case .done(.partial, _, _): return .orange
-        case .done(.failed, _, _): return .red
-        default: return Yueli.secondary
-        }
+        items = next
+        checkedCount = count
     }
 
     private func beginPreview(_ text: String) {
-        let parsed = AppStore.parseSourcesDetailed(fromJSON: text)
-        guard !parsed.sources.isEmpty else {
-            message = "没有识别到书源，请确认是 Legado 3.0 书源 JSON（单个或数组）"
-            return
+        guard !parsing else { return }
+        parsing = true
+        message = nil
+        Task {
+            let parsed = await AppStore.parseSourcesAsync(fromJSON: text)
+            parsing = false
+            guard !parsed.sources.isEmpty else {
+                message = "没有识别到书源，请确认是 Legado 3.0 书源 JSON（单个或数组）"
+                return
+            }
+            beginPreview(sources: parsed.sources,
+                         invalid: parsed.invalidCount, duplicates: parsed.duplicateCount)
         }
-        beginPreview(sources: parsed.sources,
-                     invalid: parsed.invalidCount, duplicates: parsed.duplicateCount)
     }
 
     private func beginPreview(sources: [BookSource], invalid: Int, duplicates: Int) {
         message = nil
         invalidCount = invalid
         duplicateCount = duplicates
+        // 已添加判定走集合，不逐条 contains 全表（几百×几百）。
+        let existing = Set(store.sources.map(\.bookSourceUrl))
         var seen = Set<String>()
+        seen.reserveCapacity(sources.count)
         items = sources.compactMap { source in
-            if seen.contains(source.bookSourceUrl) { return nil }
-            seen.insert(source.bookSourceUrl)
-            let added = store.sources.contains { $0.bookSourceUrl == source.bookSourceUrl }
-            return Item(source: source, alreadyAdded: added, checked: false)
+            guard seen.insert(source.bookSourceUrl).inserted else { return nil }
+            return Item(source: source,
+                        alreadyAdded: existing.contains(source.bookSourceUrl),
+                        checked: false)
         }
+        checkedCount = 0
+        usableCount = 0
+        probedCount = 0
         startProbe()
     }
 
     private func startProbe() {
         probeTask?.cancel()
         probing = true
-        for i in items.indices { items[i].state = .pending }
+        probedCount = 0
+        usableCount = 0
+        var reset = items
+        for i in reset.indices { reset[i].state = .pending }
+        items = reset
         let concurrency = max(1, min(store.checkConfig.concurrency, 16))
         probeTask = Task {
             var index = 0
+            var pending: [(Int, AppStore.ProbeResult)] = []
+            var lastFlush = Date()
+            // 攒批落到 items：整表只赋值一次，未变行靠 Equatable 跳过重绘。
+            func flush() {
+                guard !pending.isEmpty else { return }
+                var next = items
+                var usable = usableCount
+                var checked = checkedCount
+                for (i, result) in pending where i < next.count {
+                    next[i].state = .done(result.status, result.latencyMs, result.summary)
+                    if result.status == .ok || result.status == .partial {
+                        usable += 1
+                        if (!next[i].alreadyAdded || updateExisting)
+                            && !next[i].touched && !next[i].checked {
+                            next[i].checked = true
+                            checked += 1
+                        }
+                    }
+                }
+                pending.removeAll(keepingCapacity: true)
+                items = next
+                usableCount = usable
+                checkedCount = checked
+                lastFlush = Date()
+            }
+            var finished = 0
             await withTaskGroup(of: (Int, AppStore.ProbeResult).self) { group in
                 func enqueueNext() {
                     guard index < items.count else { return }
                     let i = index
                     index += 1
                     let source = items[i].source
-                    items[i].state = .probing
                     group.addTask {
                         (i, await store.probeDetailed(source))
                     }
                 }
                 for _ in 0..<min(concurrency, items.count) { enqueueNext() }
-                for await (i, result) in group {
+                for await result in group {
                     if Task.isCancelled { break }
-                    items[i].state = .done(result.status, result.latencyMs, result.summary)
-                    if (result.status == .ok || result.status == .partial)
-                        && (!items[i].alreadyAdded || updateExisting)
-                        && !items[i].touched {
-                        items[i].checked = true
+                    pending.append(result)
+                    finished += 1
+                    if pending.count >= 24
+                        || Date().timeIntervalSince(lastFlush) >= 0.3 {
+                        probedCount = finished
+                        flush()
                     }
                     enqueueNext()
                 }
             }
+            probedCount = finished
+            flush()
             probing = false
         }
     }
 
-    private func add(_ selected: [BookSource]) {
+    private func add(_ selected: [Item]) {
         probeTask?.cancel()
-        // 把识别页检测结果一并写入，管理页立刻有状态点。
-        var withResults = selected
-        for i in withResults.indices {
-            if let item = items.first(where: { $0.id == withResults[i].id }),
-               case .done(let status, let ms, let summary) = item.state {
-                withResults[i].lastCheckStatus = status
-                withResults[i].lastCheckLatencyMs = ms
-                withResults[i].lastCheckMessage = summary
-                withResults[i].lastCheckAt = Date()
+        probing = false
+        // 把识别页检测结果一并写入，管理页立刻有状态点（字典回查，不逐条 first 全表扫）。
+        let withResults = selected.map { item -> BookSource in
+            var source = item.source
+            if case .done(let status, let ms, let summary) = item.state {
+                source.lastCheckStatus = status
+                source.lastCheckLatencyMs = ms
+                source.lastCheckMessage = summary
+                source.lastCheckAt = Date()
             }
+            return source
         }
         _ = store.addSources(withResults, updateExisting: updateExisting)
         dismiss()
+    }
+}
+
+/// 识别列表行：Equatable，未变行在攒批刷新时跳过重绘（几百行时关键）。
+private struct ImportItemRow: View, Equatable {
+    var item: SourceImportView.Item
+    var updateExisting: Bool
+    var onToggle: () -> Void
+
+    static func == (lhs: ImportItemRow, rhs: ImportItemRow) -> Bool {
+        lhs.item == rhs.item && lhs.updateExisting == rhs.updateExisting
+    }
+
+    var body: some View {
+        GlassCard {
+            HStack(spacing: 12) {
+                Button(action: onToggle) {
+                    Image(systemName: item.alreadyAdded && !updateExisting
+                          ? "checkmark.circle.fill"
+                          : item.checked ? "checkmark.square.fill" : "square")
+                        .font(.system(size: 20))
+                        .foregroundStyle(item.alreadyAdded && !updateExisting
+                                         ? Yueli.secondary : Yueli.accent)
+                }.buttonStyle(.plain)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(item.source.bookSourceName)
+                            .font(.system(size: 15, weight: .semibold)).lineLimit(1)
+                        if item.alreadyAdded {
+                            Text(updateExisting ? "已添加·将更新" : "已添加")
+                                .font(.caption2).foregroundStyle(Yueli.secondary)
+                        }
+                    }
+                    item.source.badges
+                    Text(stateText).font(.caption)
+                        .foregroundStyle(stateColor).lineLimit(3)
+                }
+                Spacer()
+            }.padding(14)
+        }
+    }
+
+    private var stateText: String {
+        switch item.state {
+        case .pending: return "待检测"
+        case .probing: return "检测中…"
+        case .done(_, _, let summary): return summary
+        }
+    }
+
+    private var stateColor: Color {
+        switch item.state {
+        case .done(.ok, _, _): return Yueli.accent
+        case .done(.partial, _, _): return .orange
+        case .done(.failed, _, _): return .red
+        default: return Yueli.secondary
+        }
     }
 }
 
@@ -499,7 +646,7 @@ struct SourcesView: View {
     var body: some View { content.hidesTabBar() }
     private var content: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            LazyVStack(alignment: .leading, spacing: 12) {
                 Button {
                     showImport = true
                 } label: {
@@ -763,8 +910,11 @@ struct SourceLoginView: View {
     struct Field: Identifiable {
         var id: String { name }
         var name: String
+        var label: String
+        var type: String
         var isPassword: Bool
         var defaultValue: String
+        var options: [String] = []
     }
     struct ActionButton: Identifiable {
         var id: String { name }
@@ -778,6 +928,44 @@ struct SourceLoginView: View {
     @State private var message: String?
     @State private var running: String?
     @State private var loaded = false
+    @State private var showWebLogin = false
+
+    /// 纯 URL 型 loginUrl = 网页登录入口。
+    private var webLoginURL: URL? {
+        let raw = source.loginUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard raw.lowercased().hasPrefix("http") else { return nil }
+        return URL(string: raw)
+    }
+
+    @ViewBuilder
+    private func fieldControl(_ field: Field) -> some View {
+        switch field.type {
+        case "toggle" where field.options.count == 2:
+            Toggle(field.label, isOn: Binding(
+                get: { (values[field.name] ?? field.defaultValue) == field.options[1] },
+                set: { values[field.name] = $0 ? field.options[1] : field.options[0] }))
+                .glassField()
+        case "select" where !field.options.isEmpty:
+            Picker(field.label, selection: binding(field.name)) {
+                ForEach(field.options, id: \.self) { option in
+                    Text(option).tag(option)
+                }
+            }
+            .pickerStyle(.menu)
+            .glassField()
+        default:
+            Group {
+                if field.isPassword {
+                    SecureField(field.label, text: binding(field.name))
+                } else {
+                    TextField(field.label, text: binding(field.name))
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                }
+            }
+            .glassField()
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -790,43 +978,68 @@ struct SourceLoginView: View {
                             Text("加载登录界面…").foregroundStyle(Yueli.secondary)
                         }
                     } else if fields.isEmpty && buttons.isEmpty {
-                        Text("这个书源没有可渲染的登录表单。可能是网页登录型书源，引擎接入后在此完成；当前无法登录时，搜索/正文可能无结果。")
-                            .font(.subheadline).foregroundStyle(Yueli.secondary)
+                        if let webURL = webLoginURL {
+                            Text("这个书源是网页登录型：在网页里登录后，cookie 会保存下来供搜索/正文使用。")
+                                .font(.subheadline).foregroundStyle(Yueli.secondary)
+                            Button("打开网页登录") { showWebLogin = true }
+                                .systemGlassButton(prominent: true)
+                                .sheet(isPresented: $showWebLogin) {
+                                    SourceWebLoginView(url: webURL) {
+                                        message = "网页 cookie 已保存。回到书源管理点「检测」确认是否登录成功。"
+                                    }
+                                }
+                        } else {
+                            Text("这个书源没有可渲染的登录表单，也没有网页登录地址。")
+                                .font(.subheadline).foregroundStyle(Yueli.secondary)
+                        }
                     } else {
                         ForEach(fields) { field in
                             VStack(alignment: .leading, spacing: 5) {
-                                Text(field.name).font(.subheadline.weight(.semibold))
-                                Group {
-                                    if field.isPassword {
-                                        SecureField(field.name, text: binding(field.name))
-                                    } else {
-                                        TextField(field.name, text: binding(field.name))
-                                            .autocorrectionDisabled()
-                                            .textInputAutocapitalization(.never)
+                                Text(field.label).font(.subheadline.weight(.semibold))
+                                fieldControl(field)
+                            }
+                        }
+                        // 按钮紧凑胶囊网格，不一行一个大条。
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 96), spacing: 8)],
+                            spacing: 8
+                        ) {
+                            ForEach(buttons) { button in
+                                Button {
+                                    run(button)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        if running == button.name {
+                                            ProgressView().controlSize(.small)
+                                        }
+                                        Text(button.name)
+                                            .font(.subheadline.weight(.medium))
+                                            .lineLimit(1)
                                     }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 3)
                                 }
-                                .glassField()
+                                .systemGlassButton(
+                                    prominent: button.action.contains("login"))
+                                .disabled(running != nil)
                             }
-                        }
-                        ForEach(buttons) { button in
-                            Button {
-                                run(button)
-                            } label: {
-                                HStack {
-                                    if running == button.name { ProgressView() }
-                                    Text(button.name)
-                                        .frame(maxWidth: .infinity).padding(.vertical, 4)
+                            if buttons.isEmpty {
+                                Button {
+                                    run(ActionButton(name: "登录", action: "login"))
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        if running == "登录" {
+                                            ProgressView().controlSize(.small)
+                                        }
+                                        Text("登录")
+                                            .font(.subheadline.weight(.medium))
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 3)
                                 }
+                                .systemGlassButton(prominent: true)
+                                .disabled(running != nil)
                             }
-                            .systemGlassButton(prominent: true)
-                            .disabled(running != nil)
-                        }
-                        if buttons.isEmpty {
-                            Button("登录") {
-                                run(ActionButton(name: "登录", action: "login"))
-                            }
-                            .systemGlassButton(prominent: true)
-                            .disabled(running != nil)
                         }
                     }
                     if let message {
@@ -854,16 +1067,8 @@ struct SourceLoginView: View {
     }
 
     private func load() async {
-        // 先解析 rawJSON 里的 loginUi（静态表单不需要引擎）。
-        if let data = source.rawJSON.data(using: .utf8),
-           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let loginUi = object["loginUi"] as? String,
-           let uiData = loginUi.data(using: .utf8),
-           let items = try? JSONSerialization.jsonObject(with: uiData) as? [[String: Any]] {
-            apply(items: items)
-        }
-        if fields.isEmpty && buttons.isEmpty,
-           let adapter = store.engine as? LegadoJvmEngineAdapter,
+        // 统一走适配器：容错解析 loginUi、JS 动态表单求值、已存值回填。
+        if let adapter = store.engine as? SwiftSuiteEngineAdapter,
            let rows = try? await adapter.loginRows(source: source) {
             apply(items: rows)
         }
@@ -874,42 +1079,109 @@ struct SourceLoginView: View {
         for item in items {
             let name = (item["name"] as? String) ?? ""
             guard !name.isEmpty else { continue }
-            switch (item["type"] as? String) ?? "text" {
-            case "button":
+            let type = (item["type"] as? String) ?? "text"
+            if type == "button" {
                 buttons.append(ActionButton(
                     name: name,
-                    action: (item["action"] as? String) ?? name))
-            case "password":
-                fields.append(Field(name: name, isPassword: true,
-                                    defaultValue: (item["default"] as? String) ?? ""))
-            default:
-                fields.append(Field(name: name, isPassword: false,
-                                    defaultValue: (item["default"] as? String) ?? ""))
+                    action: (item["action"] as? String) ?? "login"))
+            } else {
+                fields.append(Field(
+                    name: name,
+                    label: (item["label"] as? String) ?? name,
+                    type: type,
+                    isPassword: type == "password",
+                    defaultValue: (item["default"] as? String) ?? "",
+                    options: (item["chars"] as? [String]) ?? []))
+                if let stored = item["value"] as? String {
+                    values[name] = stored
+                }
             }
         }
         for field in fields where values[field.name] == nil {
-            values[field.name] = field.defaultValue
+            values[field.name] = field.type == "select"
+                ? (field.options.first ?? field.defaultValue)
+                : field.defaultValue
         }
     }
 
     private func run(_ button: ActionButton) {
-        guard let adapter = store.engine as? LegadoJvmEngineAdapter else {
-            message = "引擎未接入，无法执行登录"
+        guard let adapter = store.engine as? SwiftSuiteEngineAdapter else {
+            message = "引擎不可用，无法执行登录"
             return
         }
         running = button.name
         message = nil
         Task {
             do {
-                try await adapter.loginAction(
+                let toasts = try await adapter.loginAction(
                     source: source, action: button.action, values: values)
-                message = "已执行「\(button.name)」。回到书源管理点「检测」确认是否登录成功。"
+                message = toasts.isEmpty
+                    ? "已执行「\(button.name)」。回到书源管理点「检测」确认是否登录成功。"
+                    : toasts.joined(separator: "\n")
+                // 登录态已变：发现分类/书单按新登录态重拉，不留未登录空结果。
+                await store.invalidateDiscoverAndReload(source: source)
             } catch {
                 message = "执行失败：\(AppStore.classify(error))"
             }
             running = nil
         }
     }
+}
+
+/// 网页登录型书源：WKWebView 打开 loginUrl，登录产生的 cookie
+/// 回写共享 HTTPCookieStorage，搜索/正文请求直接带上。
+struct SourceWebLoginView: View {
+    @Environment(\.dismiss) private var dismiss
+    var url: URL
+    var onSaved: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            WebLoginPage(url: url)
+                .ignoresSafeArea(edges: .bottom)
+                .navigationTitle("网页登录")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") {
+                            Task {
+                                await Self.syncCookies()
+                                onSaved()
+                                dismiss()
+                            }
+                        }
+                    }
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") { dismiss() }
+                    }
+                }
+        }
+    }
+
+    private static func syncCookies() async {
+        let cookies = await WKWebsiteDataStore.default()
+            .httpCookieStore.allCookies()
+        for cookie in cookies {
+            HTTPCookieStorage.shared.setCookie(cookie)
+        }
+    }
+}
+
+private struct WebLoginPage: UIViewRepresentable {
+    var url: URL
+
+    func makeUIView(context: Context) -> WKWebView {
+        let webView = WKWebView(frame: .zero)
+        // 先把已有 cookie 灌进去，免得每次都重新登录。
+        let store = webView.configuration.websiteDataStore.httpCookieStore
+        for cookie in HTTPCookieStorage.shared.cookies ?? [] {
+            store.setCookie(cookie)
+        }
+        webView.load(URLRequest(url: url))
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {}
 }
 
 // MARK: - 编辑书源 JSON

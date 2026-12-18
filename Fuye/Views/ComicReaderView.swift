@@ -180,6 +180,7 @@ struct ZoomableImageView: View {
 
 struct ComicReaderView: View {
     @EnvironmentObject var store: AppStore
+    @Environment(\.dismiss) private var dismiss
     var book: Book
     var record: LocalBookRecord
     var startPage: Int = 0
@@ -194,9 +195,15 @@ struct ComicReaderView: View {
     @State private var lastProgressSave = Date.distantPast
     @State private var didRestore = false
     @State private var restoreSettled = false
+    @State private var showMore = false
+    @State private var showPages = false
+    @State private var showGear = false
 
     private var pageCount: Int { record.pageFiles.count }
     private var backdrop: Color { Color(red: 0.07, green: 0.065, blue: 0.06) }
+    /// 深色画布上的浮岛墨色（与文本阅读深色纸面一致的奶油字）。
+    private var islandInk: Color { Color(red: 0.969, green: 0.945, blue: 0.898) }
+    private var islandSecondary: Color { Color.white.opacity(0.62) }
 
     var body: some View { content.hidesTabBar() }
     private var content: some View {
@@ -213,12 +220,13 @@ struct ComicReaderView: View {
             } else {
                 horizontalReader
             }
+            if pageCount > 0 { islands }
         }
-        .safeAreaInset(edge: .bottom) {
-            if pageCount > 0 { controlBar }
-        }
-        .navigationTitle(book.title)
-        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
+        .toolbar(.hidden, for: .navigationBar)
+        .sheet(isPresented: $showMore) { moreSheet.glassSheet() }
+        .sheet(isPresented: $showPages) { pagesSheet.glassSheet() }
+        .sheet(isPresented: $showGear) { gearSheet.glassSheet() }
         .onAppear {
             sessionStart = Date()
             if !didRestore {
@@ -284,7 +292,7 @@ struct ComicReaderView: View {
                             }
                     }
                 }
-                .padding(.vertical, 6)
+                .padding(.top, 76).padding(.bottom, 128)
             }
             .onChange(of: jumpTarget) { target in
                 guard let target else { return }
@@ -316,60 +324,79 @@ struct ComicReaderView: View {
             }
         }
         .tabViewStyle(.page(indexDisplayMode: .never))
+        .padding(.top, 64).padding(.bottom, 128)
     }
 
-    // MARK: 玻璃控制条
+    // MARK: v18 铬层（左下目录胶囊 / 右下齿轮胶囊，与在线漫画同风格）
 
-    private var controlBar: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 12) {
-                Picker("模式", selection: $mode) {
-                    Text("竖滑").tag(0)
-                    Text("横翻").tag(1)
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 132)
-                Spacer()
-                Text("\(pageIndex + 1) / \(pageCount) 页")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Yueli.ink)
-                    .monospacedDigit()
-            }
-            HStack(spacing: 10) {
-                Button {
-                    goToPage(pageIndex - 1)
-                } label: {
-                    Image(systemName: "chevron.left")
-                }
-                .disabled(pageIndex <= 0)
-                if pageCount > 1 {
-                    Slider(
-                        value: $sliderValue,
-                        in: 1...Double(pageCount),
-                        step: 1
-                    ) { editing in
-                        if !editing {
-                            goToPage(Int(sliderValue.rounded()) - 1)
-                        }
+    private var islands: some View {
+        MediaReaderChromeV18(
+            book: book, inkColor: islandInk, secondaryColor: islandSecondary,
+            captionText: "\(pageIndex + 1) / \(pageCount) 页 · \(mode == 0 ? "竖滑 · 点页全屏放大" : "横翻 · 捏合缩放")",
+            onDismiss: { dismiss() },
+            onAvatar: { showMore = true },
+            onTOC: { showPages = true },
+            onGear: { showGear = true })
+    }
+
+    /// 齿轮菜单：翻页模式切换 + 页面目录 + 上/下一页（全部真功能）。
+    private var gearSheet: some View {
+        NavigationStack {
+            List {
+                Section("翻页模式") {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.2)) { mode = 0 }
+                    } label: {
+                        Label("竖滑", systemImage: mode == 0 ? "checkmark" : "arrow.up.and.down")
                     }
-                    .tint(Yueli.accent)
-                } else {
-                    Spacer()
+                    Button {
+                        withAnimation(.easeOut(duration: 0.2)) { mode = 1 }
+                    } label: {
+                        Label("横翻", systemImage: mode == 1 ? "checkmark" : "arrow.left.and.right")
+                    }
                 }
-                Button {
-                    goToPage(pageIndex + 1)
-                } label: {
-                    Image(systemName: "chevron.right")
+                Section {
+                    Button {
+                        showGear = false
+                        showPages = true
+                    } label: { Label("页面目录", systemImage: "list.bullet") }
+                    Button { goToPage(pageIndex - 1) } label: {
+                        Label("上一页", systemImage: "chevron.left")
+                    }
+                    .disabled(pageIndex <= 0)
+                    Button { goToPage(pageIndex + 1) } label: {
+                        Label("下一页", systemImage: "chevron.right")
+                    }
+                    .disabled(pageIndex >= pageCount - 1)
                 }
-                .disabled(pageIndex >= pageCount - 1)
             }
-            .foregroundStyle(Yueli.ink)
-            Text(mode == 0 ? "点页可全屏捏合放大" : "捏合缩放 · 双击放大/还原")
-                .font(.caption2).foregroundStyle(Yueli.secondary)
+            .navigationTitle("漫画设置")
+            .navigationBarTitleDisplayMode(.inline)
         }
-        .padding(.horizontal, 16).padding(.vertical, 12)
-        .yueliGlass(.rounded(22), interactive: true)
-        .padding(.horizontal, 14).padding(.bottom, 10)
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
+    }
+
+    private var pagesSheet: some View {
+        ReaderTOCSheet(titles: (0..<pageCount).map { "第 \($0 + 1) 页" },
+                       currentIndex: pageIndex,
+                       inkColor: Color.primary, secondaryColor: Color.secondary) { i in
+            showPages = false
+            goToPage(i)
+        }
+    }
+
+    private var moreSheet: some View {
+        ReaderMoreSheet(
+            book: book,
+            canPrevChapter: pageIndex > 0,
+            canNextChapter: pageIndex < pageCount - 1,
+            onTOC: { showMore = false; showPages = true },
+            onBookmarks: {}, onSettings: {}, onThemeWorkshop: {},
+            onPrevChapter: { goToPage(pageIndex - 1) },
+            onNextChapter: { goToPage(pageIndex + 1) },
+            showsReaderActions: false,
+            tocLabel: "页面目录", prevLabel: "上一页", nextLabel: "下一页")
     }
 
     private func goToPage(_ index: Int) {

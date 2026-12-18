@@ -2,13 +2,10 @@ import SwiftUI
 
 /// 主题包运行时：预设 + 自定义包 + 当前应用状态（可观察，界面实时换色）。
 ///
-/// 接入方式说明（本阶段文件范围所限）：Yueli 仍是静态色、RootView/FuyeApp 未注入环境对象，
-/// 因此当前主题通过 ThemePackStore.shared 单例被阅读页 / 我的 / 主题工坊以 @ObservedObject
-/// 直接观察，应用后这三处界面立即整套换色（配色/纸纹/圆角/图标风格）。
-/// 全局接通只需后续两步、现有调用点零改动：
-/// 1. YueliTheme.swift 把 Yueli 的 static let 改为计算属性，读 ThemePackStore.shared.current 对应色；
-/// 2. RootView 以 @ObservedObject 观察 ThemePackStore.shared，主题变化时整树重绘。
-/// 在此之前，发现/藏书/首页等页仍是月璃静态色，如实如此，不假装已全局生效。
+/// 接入方式：Yueli（YueliTheme.swift）是计算属性，读 ThemePackStore.shared.current；
+/// RootView 以 @ObservedObject 观察本单例，切换主题时整树重绘，
+/// 首页/藏书/发现/我的四页与底部导航同步整套换色。
+/// 默认「系统」预设走系统原生色（深浅色自动适配）；应用其它包才换成包内配色。
 
 // MARK: - 颜色工具
 
@@ -61,17 +58,27 @@ enum ThemeHex {
 // MARK: - 主题包颜色与图标风格
 
 extension ThemePack {
-    var background: Color { Color(themeHex: backgroundHex) }
-    var paper: Color { Color(themeHex: paperHex) }
-    var accent: Color { Color(themeHex: accentHex) }
-    var ink: Color { Color(themeHex: inkHex) }
-    var secondary: Color { Color(themeHex: secondaryHex) }
-    var border: Color { Color(themeHex: borderHex) }
+    // 未改动的「系统」预设不取包内 hex，一律返回系统原生色（随系统深浅色
+    // 自动适配）；其它包（及工坊里改过颜色的系统草稿）返回包内配色，
+    // 保证编辑预览能看到改动。四页共用的 Yueli 直接读这里，切换整套同步。
+    var usesSystemColors: Bool { isSystemPreset && self == .system }
+    var background: Color {
+        usesSystemColors ? Color(.systemGroupedBackground) : Color(themeHex: backgroundHex)
+    }
+    var paper: Color {
+        usesSystemColors ? Color(.secondarySystemGroupedBackground) : Color(themeHex: paperHex)
+    }
+    var accent: Color { usesSystemColors ? .accentColor : Color(themeHex: accentHex) }
+    var ink: Color { usesSystemColors ? .primary : Color(themeHex: inkHex) }
+    var secondary: Color { usesSystemColors ? .secondary : Color(themeHex: secondaryHex) }
+    var border: Color { usesSystemColors ? Color(.separator) : Color(themeHex: borderHex) }
 
-    /// 背景渐变：纸面 → 底色 → 底色微压暗（与月璃 DawnBackground 同构，颜色随包走）。
+    /// 背景渐变：纸面 → 底色 → 底色微压暗（颜色随包走；系统预设为系统色渐变）。
     var backgroundGradient: LinearGradient {
         LinearGradient(
-            colors: [paper, background, Color(themeHex: ThemeHex.scaled(backgroundHex, by: isDark ? 1.12 : 0.965))],
+            colors: [paper, background,
+                     usesSystemColors ? background
+                         : Color(themeHex: ThemeHex.scaled(backgroundHex, by: isDark ? 1.12 : 0.965))],
             startPoint: .top, endPoint: .bottom)
     }
 }
@@ -105,7 +112,18 @@ extension ThemeIconStyle {
 // MARK: - 预设
 
 extension ThemePack {
-    /// 月璃：与现有 Yueli 静态色逐值一致（奶油白底、清新中绿强调），默认包。
+    /// 是否「系统」预设：界面色不取包内 hex，改走系统原生色并跟随系统深浅色。
+    var isSystemPreset: Bool { id == "preset.system" }
+
+    /// 系统（默认）：全界面系统原生色。包内 hex 仅供工坊预览/编辑草稿时占位，
+    /// 真正渲染时 Yueli / ThemePaperBackground 对系统预设一律改走系统色。
+    static let system = ThemePack(
+        id: "preset.system", name: "系统", isPreset: true,
+        backgroundHex: "#F2F2F7", paperHex: "#FFFFFF", accentHex: "#007AFF",
+        inkHex: "#000000", secondaryHex: "#8A8A8E", borderHex: "#C6C6C8",
+        cornerRadius: 20, paperTexture: .none, iconStyle: .glass, isDark: false)
+
+    /// 月璃：奶油白底、清新中绿强调。
     static let yueli = ThemePack(
         id: "preset.yueli", name: "月璃", isPreset: true,
         backgroundHex: "#FAF6EE", paperHex: "#FBF8F1", accentHex: "#2E9E7B",
@@ -130,7 +148,7 @@ extension ThemePack {
         inkHex: "#3A2C20", secondaryHex: "#96826C", borderHex: "#DEC7A499",
         cornerRadius: 12, paperTexture: .fibers, iconStyle: .solid, isDark: false)
 
-    static let presets: [ThemePack] = [.yueli, .qingci, .yehang, .nuanzhi]
+    static let presets: [ThemePack] = [.system, .yueli, .qingci, .yehang, .nuanzhi]
 }
 
 // MARK: - 存储
@@ -159,9 +177,10 @@ final class ThemePackStore: ObservableObject {
         let customs = Persistence.load([ThemePack].self, name: "themeCustomPacks", fallback: [])
         let currentId = Persistence.load([String].self, name: "themeCurrentId", fallback: []).first
         customPacks = customs
+        // 无已保存选择时默认「系统」预设（系统原生色），不默认奶油白+绿。
         current = ThemePack.presets.first { $0.id == currentId }
             ?? customs.first { $0.id == currentId }
-            ?? .yueli
+            ?? .system
     }
 
     var allPacks: [ThemePack] { ThemePack.presets + customPacks }
@@ -212,12 +231,12 @@ final class ThemePackStore: ObservableObject {
         return .saved(pack)
     }
 
-    /// 删除自定义包（预设不可删）；删的是当前包则回落月璃。
+    /// 删除自定义包（预设不可删）；删的是当前包则回落系统预设。
     func delete(_ pack: ThemePack) {
         guard !pack.isPreset else { return }
         customPacks.removeAll { $0.id == pack.id }
         persistCustomPacks()
-        if current.id == pack.id { apply(.yueli) }
+        if current.id == pack.id { apply(.system) }
     }
 
     // MARK: 导入 / 导出
@@ -322,10 +341,19 @@ struct ThemePaperBackground: View {
 
     private var content: some View {
         ZStack {
-            if flat {
+            // 与四页共用同一主题：系统预设走系统背景分层
+            // （页面 grouped 底，flat 纸面 secondary grouped）；
+            // 其它主题包走包内底色/纸面色，工坊预览草稿亦然。
+            if pack.usesSystemColors {
+                if flat {
+                    Color(.secondarySystemGroupedBackground)
+                } else {
+                    Color(.systemGroupedBackground)
+                }
+            } else if flat {
                 pack.paper
             } else {
-                pack.backgroundGradient
+                pack.background
             }
             if pack.paperTexture != .none {
                 Canvas { context, size in
@@ -378,5 +406,13 @@ struct ThemePaperBackground: View {
                 }
             }
         }
+    }
+}
+
+
+extension ThemePack {
+    /// 槽位图标：自制优先，否则默认；再按图标风格加/去 .fill。
+    func iconSymbol(slot: String, fallback: String) -> String {
+        iconStyle.symbol(customIcons[slot] ?? fallback)
     }
 }

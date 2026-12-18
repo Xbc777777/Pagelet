@@ -116,7 +116,7 @@ struct GlassProminentButtonStyle: ButtonStyle {
                 .font(.system(size: 15, weight: .semibold))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
-                .glassEffect(.regular.tint(.accentColor).interactive(), in: Capsule())
+                .glassEffect(.regular.tint(Yueli.accent).interactive(), in: Capsule())
                 .foregroundStyle(.white)
                 .opacity(isEnabled ? 1 : 0.45)
         } else {
@@ -133,7 +133,7 @@ struct GlassProminentButtonStyle: ButtonStyle {
             .foregroundStyle(.white)
             .padding(.horizontal, 18)
             .padding(.vertical, 10)
-            .yueliGlass(.capsule, tint: .accentColor, interactive: true)
+            .yueliGlass(.capsule, tint: Yueli.accent, interactive: true)
             .opacity(isEnabled ? (configuration.isPressed ? 0.75 : 1) : 0.45)
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
     }
@@ -150,7 +150,7 @@ struct GlassButtonStyle: ButtonStyle {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
                 .glassEffect(.regular.interactive(), in: Capsule())
-                .foregroundStyle(Color.primary)
+                .foregroundStyle(Yueli.ink)
                 .opacity(isEnabled ? 1 : 0.45)
         } else {
             fallback(configuration)
@@ -163,7 +163,7 @@ struct GlassButtonStyle: ButtonStyle {
     private func fallback(_ configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(Color.primary)
+            .foregroundStyle(Yueli.ink)
             .padding(.horizontal, 18)
             .padding(.vertical, 10)
             .yueliGlass(.capsule, interactive: true)

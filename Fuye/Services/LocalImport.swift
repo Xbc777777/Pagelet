@@ -1321,7 +1321,7 @@ enum LocalImporter {
         guard let url = URL(string: trimmed),
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
               url.host != nil else {
-            throw LocalImportError.unsupported("链接无效，请输入 http/https 的 m3u8 地址")
+            throw LocalImportError.unsupported("链接无效，请输入 http/https 的 m3u8/mp4 视频地址")
         }
         if let existing = LocalLibrary.loadRecords().first(where: { $0.streamURLString == trimmed }) {
             return ImportOutcome(
@@ -1335,18 +1335,20 @@ enum LocalImporter {
         let finalTitle = title.trimmingCharacters(in: .whitespaces).isEmpty
             ? (fallbackTitle.isEmpty ? "未命名视频" : fallbackTitle)
             : title.trimmingCharacters(in: .whitespaces)
+        let ext = url.pathExtension.lowercased()
+        let format = ext == "mp4" ? "MP4" : (ext == "mov" ? "MOV" : "M3U8")
         var record = LocalBookRecord(
             id: id,
             book: Book(title: finalTitle, bookUrl: "local://\(id)", sourceUrl: "local://\(id)"),
-            format: "M3U8",
+            format: format,
             directoryName: id,
             originalFileName: url.lastPathComponent,
             streamURLString: trimmed)
         record.book.sourceName = "本地导入"
         record.book.mediaType = .video
-        record.book.kind = "视频 · m3u8"
-        record.book.intro = "m3u8 链接导入，播放时在线拉流；链接失效后需重新添加。"
-        record.book.latestChapter = "m3u8 流"
+        record.book.kind = "视频 · \(format.lowercased())"
+        record.book.intro = "视频链接导入，播放时在线拉流；链接失效后需重新添加。"
+        record.book.latestChapter = "在线流"
         LocalLibrary.upsert(record)
         return ImportOutcome(book: record.book, alreadyExisted: false,
                              message: "已添加《\(finalTitle)》")
@@ -1641,7 +1643,7 @@ struct LocalBookDetailView: View {
         store.shelf.first { $0.id == book.id }?.progress
     }
 
-    var body: some View { content.hidesTabBar() }
+    var body: some View { content.hidesTabBar().background(DisableInteractivePop()) }
     private var content: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -1664,11 +1666,11 @@ struct LocalBookDetailView: View {
 
                 primaryButton
 
-                if !book.intro.isEmpty {
+                if !TextClean.plainText(book.intro).isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("简介").font(.headline).foregroundStyle(Yueli.ink)
                         GlassCard {
-                            Text(book.intro).font(.subheadline).foregroundStyle(Yueli.ink)
+                            Text(TextClean.plainText(book.intro)).font(.subheadline).foregroundStyle(Yueli.ink)
                                 .padding(16).frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
@@ -1837,8 +1839,17 @@ struct LocalBookDetailView: View {
 
 // MARK: - 本地文本阅读页（TXT / EPUB，含图片章节）
 //
-// 与 ReaderView 共用排版设置（store.readerSettings）、ReaderPaginator 分页与
-// recordProgress；区别仅在正文来源是本地存盘而非书源引擎。
+// 与 ReaderView 共用排版设置（store.readerSettings）、ReaderPaginator 分页、
+// recordProgress 与 v18 铬层（ReaderChromeV18 / 头像面板 / ReaderSettingsPanel，
+// 本地无书源评论故气泡项禁用、无书源项如实变灰）；区别仅在正文来源是本地存盘。
+
+/// 滚动模式内容 frame 上报（折算当前页码用）。
+struct LocalScrollFrameKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        value = nextValue()
+    }
+}
 
 struct LocalReaderBlock: Identifiable {
     enum Kind {
@@ -1851,23 +1862,45 @@ struct LocalReaderBlock: Identifiable {
 
 struct LocalTextReaderView: View {
     @EnvironmentObject var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var systemScheme
     var book: Book
     var record: LocalBookRecord
     var startChapter: Int = 0
 
     @State private var chapterIndex = 0
     @State private var pageIndex = 0
-    @State private var pages: [String] = []
+    @State private var pages: [ReaderPage] = []
     @State private var blocks: [LocalReaderBlock] = []
     @State private var rawBody = ""
     @State private var loadError: String?
+    @State private var isLoadingChapter = true
+    @State private var loadGeneration = 0
+    @State private var paginateGeneration = 0
     @State private var showChrome = false
     @State private var showSettings = false
     @State private var showChapters = false
+    @State private var lastTapAt: Date?
+    @State private var lastTapLocation: CGPoint?
+    @State private var pageGlobalOrigin: CGPoint = .zero
+    @State private var showBookmarks = false
+    @State private var showBookPanel = false
+    @State private var settingsInitialSection: ReaderPanelSection?
+    @State private var toastText: String?
+    @State private var showThemeWorkshop = false
+    @State private var bookmarks: [ReaderBookmark] = []
     @State private var viewport: CGSize = .zero
     @State private var zoomImage: ZoomImageItem?
     @State private var sessionStart = Date()
     @State private var pagesTurned = 0
+    /// 滚动模式待定位的块序号（续读恢复 / 书签跳转 / 切章回顶）。
+    @State private var pendingScrollBlock: Int?
+    /// 翻页方向（1 下一页 / -1 上一页），与在线阅读同一套过渡。
+    @State private var turnDirection: Int = 1
+    /// 长按选字「替换净化」输入框。
+    @State private var showPurifyAlert = false
+    @State private var purifyFind = ""
+    @State private var purifyReplace = ""
 
     private var settings: ReaderSettings { store.readerSettings }
     private var chapter: LocalChapterRecord? {
@@ -1879,52 +1912,148 @@ struct LocalTextReaderView: View {
     private var useScrollMode: Bool {
         hasImages || settings.pageMode == 2
     }
-    private var paperColor: Color {
-        settings.night ? Color(red: 0.08, green: 0.09, blue: 0.10) : Yueli.paper
+    /// 纸面与在线阅读同一套色板：跟随系统时按系统外观选浅/深，否则按夜间开关。
+    private var effectiveDark: Bool {
+        settings.followSystem ? systemScheme == .dark : settings.night
     }
-    private var inkColor: Color {
-        settings.night ? Color(red: 0.82, green: 0.80, blue: 0.75) : Yueli.ink
+    private var paperEntry: (paper: Color, ink: Color, name: String) {
+        ReaderPaperPalette.entry(dark: effectiveDark,
+                                 index: effectiveDark ? settings.darkPaper : settings.lightPaper)
     }
-    private var bodyFont: Font {
-        .system(size: settings.fontSize, design: .serif)
-    }
+    private var paperColor: Color { paperEntry.paper }
+    private var inkColor: Color { paperEntry.ink }
+    private var secondaryColor: Color { paperEntry.ink.opacity(0.55) }
+    /// 显示段落：与在线阅读同一净化/缩进处理，分页测高与渲染用同一份文本。
     private var paragraphs: [String] {
         rawBody.components(separatedBy: "\n")
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && !$0.hasPrefix(localImageMarkerPrefix) }
+            .map { ReaderTextStyling.displayParagraph($0, settings: settings, bookId: book.id) }
+    }
+    /// 朗读文本：去掉图片标记的本章正文。
+    private var speechText: String {
+        blocks.compactMap { block -> String? in
+            if case .text(let paragraph) = block.kind { return paragraph }
+            return nil
+        }.joined(separator: "\n")
+    }
+    private var isBookmarked: Bool {
+        bookmarks.contains { $0.chapterIndex == chapterIndex && $0.pageIndex == pageIndex }
     }
 
     var body: some View { content.hidesTabBar() }
     private var content: some View {
         GeometryReader { geo in
             ZStack {
-                paperColor.ignoresSafeArea()
+                ReaderPaperBackground(
+                    paper: paperColor, ink: inkColor, dark: effectiveDark,
+                    peach: !effectiveDark && settings.lightPaper == 0)
                 content(size: geo.size)
-                if showChrome { chrome }
+                                if showBookPanel {
+                    Color.black.opacity(0.18).ignoresSafeArea()
+                        .onTapGesture {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                showBookPanel = false
+                            }
+                        }
+                }
+                if showSettings {
+                    Color.black.opacity(0.12).ignoresSafeArea()
+                        .onTapGesture { closeSettings() }
+                }
+                if showChrome && !isLoadingChapter && loadError == nil { chrome }
+                if showBookPanel {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            bookPanel
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 66)
+                    .transition(.opacity.combined(
+                        with: .scale(scale: 0.96, anchor: .topTrailing)))
+                }
+                if showSettings {
+                    VStack {
+                        Spacer()
+                        ReaderSettingsPanel(
+                            showBubbles: .constant(true),
+                            showChapterEnd: .constant(true),
+                            chapterTitle: chapter?.title ?? book.title,
+                            chapterText: speechText,
+                            showsCommentOptions: false,
+                            bookId: book.id,
+                            bookTitle: book.title,
+                            initialSection: settingsInitialSection,
+                            onClose: { closeSettings() },
+                            onThemeWorkshop: { showThemeWorkshop = true })
+                        .environmentObject(store)
+                        .padding(.horizontal, 10).padding(.bottom, 10)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+                if let toastText {
+                    VStack {
+                        Spacer()
+                        ReaderToastV18(text: toastText)
+                            .padding(.bottom, 118)
+                    }
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+                }
             }
             .onAppear {
                 viewport = geo.size
                 sessionStart = Date()
+                let bid = book.id
+                Task.detached(priority: .utility) {
+                    ReaderFontStore.registerAll()
+                    let marks = ReaderBookmarkStore.list(bookId: bid)
+                    await MainActor.run { bookmarks = marks }
+                }
+                UIDevice.current.isBatteryMonitoringEnabled = true
+                UIApplication.shared.isIdleTimerDisabled = settings.keepAwake
                 let saved = store.shelf.first { $0.id == book.id }?.progress
                 let target = min(max(startChapter, 0), max(record.chapters.count - 1, 0))
                 loadChapter(target, restorePage: saved?.chapterIndex == target)
             }
             .onChange(of: geo.size) { size in
+                guard abs(size.width - viewport.width) > 2
+                    || abs(size.height - viewport.height) > 2 else { return }
                 viewport = size
-                repaginate(keepPage: true)
+                Task { await repaginate(keepPage: true) }
             }
-            .onChange(of: settings) { _ in repaginate(keepPage: true) }
+            .onChange(of: settings) { _ in Task { await repaginate(keepPage: true) } }
+            .onChange(of: settings.keepAwake) { awake in
+                UIApplication.shared.isIdleTimerDisabled = awake
+            }
             .onDisappear {
+                UIApplication.shared.isIdleTimerDisabled = false
                 saveProgress()
                 ReadingActivityStore.record(
                     seconds: min(Date().timeIntervalSince(sessionStart), 4 * 3600),
                     pages: pagesTurned)
             }
         }
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(showChrome ? .visible : .hidden, for: .navigationBar)
-        .sheet(isPresented: $showSettings) { settingsSheet }
-        .sheet(isPresented: $showChapters) { chapterSheet }
+        .preferredColorScheme(settings.followSystem ? nil : (effectiveDark ? .dark : .light))
+        .navigationBarBackButtonHidden(true)
+        .toolbar(.hidden, for: .navigationBar)
+        .environment(\.readerTextActions, textActions)
+        .alert("替换净化", isPresented: $showPurifyAlert) {
+            TextField("查找", text: $purifyFind)
+            TextField("替换为（留空即删除）", text: $purifyReplace)
+            Button("取消", role: .cancel) {}
+            Button("添加规则") { addPurifyRule() }
+        } message: {
+            Text("显示前把正文中的查找词替换掉，原文数据不动。")
+        }
+        .sheet(isPresented: $showChapters) { chapterSheet.glassSheet() }
+        .sheet(isPresented: $showBookmarks) { bookmarksSheet.glassSheet() }
+        .sheet(isPresented: $showThemeWorkshop) {
+            NavigationStack { ThemeWorkshopView() }.glassSheet()
+        }
         .fullScreenCover(item: $zoomImage) { item in
             ZStack(alignment: .topTrailing) {
                 Color.black.ignoresSafeArea()
@@ -1940,78 +2069,404 @@ struct LocalTextReaderView: View {
         }
     }
 
+    // MARK: v18 铬层与头像面板（与在线阅读共用同一套组件）
+
+    private var chrome: some View {
+        ReaderChromeV18(
+            book: book, inkColor: inkColor, secondaryColor: secondaryColor,
+            effectiveDark: effectiveDark, avatarHighlighted: showBookPanel,
+            onDismiss: { dismiss() },
+            onAvatar: {
+                withAnimation(.easeOut(duration: 0.22)) { showBookPanel.toggle() }
+            },
+            onTOC: { showChapters = true },
+            onSettings: {
+                settingsInitialSection = nil
+                withAnimation(.easeOut(duration: 0.25)) { showSettings = true }
+            },
+            onSetDark: { dark in
+                var updated = store.readerSettings
+                updated.followSystem = false
+                updated.night = dark
+                store.readerSettings = updated
+                store.readerSettings.preset = .custom
+            },
+            onPrevChapter: { loadChapter(chapterIndex - 1, restorePage: false) },
+            onNextChapter: { loadChapter(chapterIndex + 1, restorePage: false) })
+    }
+
+
+    private func closeSettings() {
+        withAnimation(.easeOut(duration: 0.22)) { showSettings = false }
+        settingsInitialSection = nil
+    }
+
+    private var bookPanel: some View {
+        ReaderBookPanelV18(
+            book: book,
+            configText: "本地文件 · \(record.format)",
+            progressText: "\(pageIndex + 1) / \(max(pages.count, 1)) 页",
+            actions: bookActions,
+            inkColor: inkColor, secondaryColor: secondaryColor)
+    }
+
+    /// 本地书八宫格：刷新（重读本章文件）/ 替换净化 / 书签列表真功能；
+    /// 刷新目录/清缓存/登录/换源/浏览器无书源可接，如实禁用变灰，不造假。
+    private var bookActions: [ReaderBookAction] {
+        [
+            ReaderBookAction(id: "refresh", label: "刷新", icon: "arrow.clockwise") {
+                showBookPanel = false
+                loadChapter(chapterIndex, restorePage: false,
+                            restorePageIndex: pageIndex)
+                showToast("已重新读取本章")
+            },
+            ReaderBookAction(id: "refreshTOC", label: "刷新目录",
+                             icon: "list.bullet.indent", enabled: false) {},
+            ReaderBookAction(id: "clearCache", label: "清缓存刷新",
+                             icon: "trash", enabled: false) {},
+            ReaderBookAction(id: "login", label: "登录", icon: "person",
+                             enabled: false) {},
+            ReaderBookAction(id: "switch", label: "换源",
+                             icon: "arrow.left.arrow.right", enabled: false) {},
+            ReaderBookAction(id: "purify", label: "替换净化", textIcon: "A→B") {
+                showBookPanel = false
+                settingsInitialSection = .purify
+                withAnimation(.easeOut(duration: 0.25)) { showSettings = true }
+            },
+            ReaderBookAction(id: "bookmarks", label: "书签列表", icon: "bookmark") {
+                showBookPanel = false
+                showBookmarks = true
+            },
+            ReaderBookAction(id: "browser", label: "浏览器打开", icon: "globe",
+                             enabled: false) {},
+        ]
+    }
+
+    private func showToast(_ text: String) {
+        withAnimation { toastText = text }
+        Task {
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            withAnimation { if toastText == text { toastText = nil } }
+        }
+    }
+
+
+    // MARK: 长按选字菜单动作（书签/高亮/替换净化，真实落盘）
+
+    private var textActions: ReaderTextActions {
+        ReaderTextActions(
+            bookId: book.id,
+            onBookmark: { _ in
+                if isBookmarked {
+                    showToast("本页已有书签")
+                } else {
+                    toggleBookmark()
+                    showToast("已加书签")
+                }
+            },
+            onHighlight: { selected in
+                let keyword = String(selected.prefix(40))
+                if store.readerSettings.highlightRules.contains(where: { $0.keyword == keyword }) {
+                    showToast("已有这条高亮规则")
+                } else {
+                    store.readerSettings.highlightRules.append(
+                        HighlightRule(keyword: keyword))
+                    showToast("已高亮「\(keyword)」")
+                }
+            },
+            onPurifyRequest: { selected in
+                purifyFind = String(selected.prefix(60))
+                purifyReplace = ""
+                showPurifyAlert = true
+            },
+            onToast: { showToast($0) },
+            onTap: { windowLocation in
+                let location = CGPoint(
+                    x: windowLocation.x - pageGlobalOrigin.x,
+                    y: windowLocation.y - pageGlobalOrigin.y)
+                if useScrollMode {
+                    guard !isDuplicateTap(at: location) else { return }
+                    withAnimation {
+                        if showBookPanel { showBookPanel = false }
+                        else if showSettings { closeSettings() }
+                        else { showChrome.toggle() }
+                    }
+                } else {
+                    handleTap(at: location, width: viewport.width)
+                }
+            })
+    }
+
+    private func isDuplicateTap(at location: CGPoint) -> Bool {
+        let now = Date()
+        defer {
+            lastTapAt = now
+            lastTapLocation = location
+        }
+        guard let lastTapAt, let lastTapLocation,
+              now.timeIntervalSince(lastTapAt) < 0.35,
+              hypot(location.x - lastTapLocation.x,
+                    location.y - lastTapLocation.y) < 24
+        else { return false }
+        return true
+    }
+
+    private func addPurifyRule() {
+        let find = purifyFind.trimmingCharacters(in: .whitespaces)
+        guard !find.isEmpty else { return }
+        store.readerSettings.replaceRules.append(
+            PurifyRule(find: find, replace: purifyReplace))
+        showToast(purifyReplace.isEmpty
+                  ? "已净化删除「\(find)」"
+                  : "已替换「\(find)」→「\(purifyReplace)」")
+    }
+
+    private func toggleBookmark() {
+        if isBookmarked {
+            bookmarks.removeAll { $0.chapterIndex == chapterIndex && $0.pageIndex == pageIndex }
+        } else {
+            bookmarks.append(ReaderBookmark(chapterIndex: chapterIndex,
+                                            chapterTitle: chapter?.title ?? "",
+                                            pageIndex: pageIndex))
+        }
+        ReaderBookmarkStore.save(bookmarks, bookId: book.id)
+    }
+
+    // MARK: 正文
+
     @ViewBuilder
     private func content(size: CGSize) -> some View {
-        if let loadError {
+        if isLoadingChapter {
+            ZStack(alignment: .topLeading) {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("正在加载正文…").font(.subheadline)
+                        .foregroundStyle(secondaryColor)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ReaderBackButton(inkColor: inkColor) { dismiss() }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+            }
+        } else if let loadError {
             VStack(spacing: 12) {
                 Image(systemName: "exclamationmark.triangle")
-                    .font(.system(size: 28)).foregroundStyle(Yueli.secondary)
-                Text(loadError).font(.subheadline).foregroundStyle(Yueli.secondary)
+                    .font(.system(size: 28)).foregroundStyle(secondaryColor)
+                Text(loadError).font(.subheadline).foregroundStyle(secondaryColor)
                     .multilineTextAlignment(.center).padding(.horizontal, 32)
+                Button("返回") { dismiss() }
+                    .systemGlassButton(prominent: true)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if useScrollMode {
-            ScrollView {
-                VStack(alignment: .leading, spacing: settings.paragraphSpacing) {
-                    chapterTitle
-                    ForEach(blocks) { block in
+            scrollContent
+        } else {
+            pagedContent(size: size)
+        }
+    }
+
+    private var scrollContent: some View {
+        ScrollViewReader { proxy in
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: settings.paragraphSpacing) {
+                if settings.showChapterTitle { chapterTitle }
+                ForEach(blocks) { block in
+                    Group {
                         switch block.kind {
                         case .text(let paragraph):
-                            Text(paragraph).font(bodyFont)
-                                .lineSpacing(settings.lineSpacing)
-                                .foregroundStyle(inkColor)
+                            ReaderParagraphText(
+                                text: ReaderTextStyling.displayParagraph(paragraph, settings: settings, bookId: book.id),
+                                settings: settings, inkColor: inkColor)
                         case .image(let source):
                             imageBlock(source)
                         }
                     }
-                    HStack {
-                        Button("上一章") { loadChapter(chapterIndex - 1, restorePage: false) }
-                            .disabled(chapterIndex <= 0)
-                        Spacer()
-                        Button("下一章") { loadChapter(chapterIndex + 1, restorePage: false) }
-                            .disabled(chapterIndex >= record.chapters.count - 1)
-                    }
-                    .font(.subheadline.weight(.semibold)).foregroundStyle(Yueli.accent)
-                    .padding(.top, 18)
+                    .id(block.id)
                 }
-                .padding(.horizontal, settings.horizontalMargin)
-                .padding(.vertical, 24)
-            }
-            .onTapGesture { withAnimation { showChrome.toggle() } }
-        } else {
-            ZStack {
-                VStack(alignment: .leading, spacing: settings.paragraphSpacing) {
-                    if pageIndex == 0 { chapterTitle }
-                    if pages.indices.contains(pageIndex) {
-                        Text(pages[pageIndex]).font(bodyFont)
-                            .lineSpacing(settings.lineSpacing)
-                            .foregroundStyle(inkColor)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
+                HStack(spacing: 14) {
+                    Button("上一章") { loadChapter(chapterIndex - 1, restorePage: false) }
+                        .systemGlassButton()
+                        .disabled(chapterIndex <= 0)
                     Spacer()
-                    HStack {
-                        Text(chapter?.title ?? "").font(.caption2)
-                            .foregroundStyle(Yueli.secondary).lineLimit(1)
-                        Spacer()
-                        Text("\(pageIndex + 1) / \(max(pages.count, 1))")
-                            .font(.caption2).foregroundStyle(Yueli.secondary)
-                    }
+                    Button("下一章") { loadChapter(chapterIndex + 1, restorePage: false) }
+                        .systemGlassButton(prominent: true)
+                        .disabled(chapterIndex >= record.chapters.count - 1)
                 }
-                .padding(.horizontal, settings.horizontalMargin)
-                .padding(.top, 24).padding(.bottom, 18)
-                .id("\(chapterIndex)-\(pageIndex)")
-
-                HStack(spacing: 0) {
-                    Color.clear.contentShape(Rectangle())
-                        .onTapGesture { turnPage(-1) }
-                    Color.clear.contentShape(Rectangle())
-                        .frame(width: size.width * 0.34)
-                        .onTapGesture { withAnimation { showChrome.toggle() } }
-                    Color.clear.contentShape(Rectangle())
-                        .onTapGesture { turnPage(1) }
+                .padding(.top, 18)
+            }
+            .padding(.horizontal, settings.horizontalMargin)
+            .padding(.top, ReaderV18.topInset + settings.topMargin)
+            .padding(.bottom, ReaderV18.bottomInset + settings.bottomMargin + 24)
+            .background {
+                GeometryReader { geo in
+                    Color.clear.preference(
+                        key: LocalScrollFrameKey.self,
+                        value: geo.frame(in: .named("localReaderScroll")))
                 }
             }
         }
+        .coordinateSpace(name: "localReaderScroll")
+        .onPreferenceChange(LocalScrollFrameKey.self) { frame in
+            // 滚动位置折算成页码：浮岛页码/书签/续读进度在滚动与
+            // 图片章里也真实跟随，不再恒为第 1 页。
+            guard useScrollMode, pages.count > 1, frame.height > viewport.height else { return }
+            let fraction = min(max(-frame.minY / (frame.height - viewport.height), 0), 1)
+            let approx = Int((fraction * Double(pages.count - 1)).rounded())
+            if approx != pageIndex { pageIndex = approx }
+        }
+        .onChange(of: pendingScrollBlock) { target in
+            guard let target else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                proxy.scrollTo(target, anchor: .top)
+                pendingScrollBlock = nil
+            }
+        }
+        .onAppear {
+            if let target = pendingScrollBlock {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    proxy.scrollTo(target, anchor: .top)
+                    pendingScrollBlock = nil
+                }
+            }
+        }
+        .onTapGesture {
+            withAnimation {
+                if showBookPanel { showBookPanel = false }
+                else if showSettings { closeSettings() }
+                else { showChrome.toggle() }
+            }
+        }
+        }
+    }
+
+    /// 页码 → 滚动块序号（按比例折算，图片章同样适用）。
+    private func scrollBlock(forPage page: Int) -> Int {
+        guard blocks.count > 1, pages.count > 1 else { return 0 }
+        let fraction = Double(min(max(page, 0), pages.count - 1)) / Double(pages.count - 1)
+        return Int((fraction * Double(blocks.count - 1)).rounded())
+    }
+
+    private func pagedContent(size: CGSize) -> some View {
+        ZStack {
+            VStack(alignment: .leading, spacing: settings.paragraphSpacing) {
+                if settings.showHeader { headerRow }
+                if pageIndex == 0 && settings.showChapterTitle { chapterTitle }
+                if pages.indices.contains(pageIndex) {
+                    ForEach(pages[pageIndex]) { block in
+                        ReaderParagraphText(text: block.text, settings: settings, inkColor: inkColor)
+                    }
+                }
+                Spacer()
+                footerRow
+            }
+            .padding(.horizontal, settings.horizontalMargin)
+            .padding(.top, ReaderV18.topInset + settings.topMargin)
+            .padding(.bottom, ReaderV18.bottomInset + settings.bottomMargin)
+            .id("\(chapterIndex)-\(pageIndex)")
+            .transition(pageTransition)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .background(GeometryReader { geo in
+            Color.clear
+                .onAppear { pageGlobalOrigin = geo.frame(in: .global).origin }
+                .onChange(of: geo.frame(in: .global).origin) { origin in
+                    pageGlobalOrigin = origin
+                }
+        })
+        .gesture(SpatialTapGesture().onEnded { value in
+            handleTap(at: value.location, width: size.width)
+        })
+        .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { value in
+            let dx = value.translation.width
+            let predicted = value.predictedEndTranslation.width
+            if abs(dx) > 32, abs(dx) > abs(value.translation.height) {
+                turnPage(dx < 0 ? 1 : -1)
+            } else if abs(predicted) > 90,
+                      abs(predicted) > abs(value.predictedEndTranslation.height) {
+                turnPage(predicted < 0 ? 1 : -1)
+            }
+        })
+    }
+
+    /// 分页手势：横滑翻页；点按先关设置/铬层，再左右三分区翻页/呼出（与在线阅读一致）。
+    private func handleTap(at location: CGPoint, width: CGFloat) {
+        guard !isDuplicateTap(at: location) else { return }
+        if showBookPanel {
+            withAnimation { showBookPanel = false }
+            return
+        }
+        if showSettings {
+            closeSettings()
+            return
+        }
+        let col = min(2, max(0, Int(location.x / max(width, 1) * 3)))
+        let row = min(2, max(0, Int(location.y / max(viewport.height, 1) * 3)))
+        let zone = row * 3 + col
+        let action = settings.tapZones.indices.contains(zone) ? settings.tapZones[zone] : 3
+        switch action {
+        case 1: turnPage(-1)
+        case 2: turnPage(1)
+        case 4: showChapters = true
+        case 5:
+            settingsInitialSection = nil
+            withAnimation(.easeOut(duration: 0.25)) { showSettings = true }
+        case 6: toggleBookmark()
+        case 3: withAnimation { showChrome.toggle() }
+        default: break
+        }
+    }
+
+    private var pageTransition: AnyTransition {
+        ReaderPageTurn.transition(mode: settings.pageMode,
+                                  direction: turnDirection,
+                                  paper: paperColor, ink: inkColor)
+    }
+
+    private var chapterTitle: some View {
+        ReaderChapterHeader(
+            chapterTitle: chapter?.title ?? "",
+            bookTitle: book.title,
+            chapterIndex: chapterIndex,
+            inkColor: inkColor, secondaryColor: secondaryColor,
+            titleSize: settings.titleSize,
+            centered: settings.titleAlignment == 1)
+    }
+
+    private var headerRow: some View {
+        HStack {
+            Text("\(book.title) · \(chapter?.title ?? "")")
+                .font(.caption).foregroundStyle(secondaryColor).lineLimit(1)
+            Spacer()
+            Text(progressPercentText).font(.caption).foregroundStyle(secondaryColor)
+        }
+    }
+
+    private var footerRow: some View {
+        HStack(spacing: 12) {
+            if settings.footerPage {
+                Text("\(pageIndex + 1) / \(max(pages.count, 1))")
+            }
+            if settings.footerProgress {
+                Text(progressPercentText)
+            }
+            Spacer()
+            if settings.footerTime {
+                Text(Date().formatted(date: .omitted, time: .shortened))
+            }
+            if settings.footerBattery && UIDevice.current.batteryLevel >= 0 {
+                Text("\(Int(UIDevice.current.batteryLevel * 100))%")
+            }
+        }
+        .font(.caption2).foregroundStyle(secondaryColor)
+    }
+
+    private var progressPercentText: String {
+        guard !record.chapters.isEmpty else { return "" }
+        let chapterPart = Double(chapterIndex) / Double(record.chapters.count)
+        let pagePart = pages.isEmpty ? 0
+            : Double(pageIndex + 1) / Double(max(pages.count, 1)) / Double(record.chapters.count)
+        return "\(Int(((chapterPart + pagePart) * 100).rounded()))%"
     }
 
     @ViewBuilder
@@ -2046,144 +2501,107 @@ struct LocalTextReaderView: View {
         }
     }
 
-    private var chapterTitle: some View {
-        Text(chapter?.title ?? "")
-            .font(.system(size: 22, weight: .bold, design: .serif))
-            .foregroundStyle(inkColor)
-            .padding(.bottom, 6)
-    }
-
-    private var chrome: some View {
-        VStack {
-            HStack {
-                Text(book.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                Spacer()
-                Text(chapter?.title ?? "").font(.caption)
-                    .foregroundStyle(Yueli.secondary).lineLimit(1)
-            }
-            .padding(.horizontal, 16).padding(.vertical, 10)
-            .yueliGlass(.capsule, interactive: true)
-            .padding(.horizontal, 14).padding(.top, 8)
-            Spacer()
-            HStack(spacing: 22) {
-                chromeButton("list.bullet", "目录") { showChapters = true }
-                chromeButton(settings.night ? "sun.max" : "moon", "夜间") {
-                    store.readerSettings.night.toggle()
-                    store.readerSettings.preset = .custom
-                }
-                chromeButton("textformat.size", "排版") { showSettings = true }
-                chromeButton("chevron.left", "上章") { loadChapter(chapterIndex - 1, restorePage: false) }
-                chromeButton("chevron.right", "下章") { loadChapter(chapterIndex + 1, restorePage: false) }
-            }
-            .padding(.horizontal, 20).padding(.vertical, 10)
-            .yueliGlass(.capsule, interactive: true)
-            .padding(.bottom, 14)
-        }
-    }
-
-    private func chromeButton(_ icon: String, _ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 2) {
-                Image(systemName: icon).font(.system(size: 17, weight: .semibold))
-                Text(title).font(.caption2)
-            }
-            .foregroundStyle(inkColor)
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var settingsSheet: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Text("排版").font(.headline)
-            HStack(spacing: 12) {
-                Text("字号").font(.subheadline).frame(width: 40, alignment: .leading)
-                Slider(value: Binding(
-                    get: { settings.fontSize },
-                    set: { store.readerSettings.fontSize = $0; store.readerSettings.preset = .custom }),
-                       in: 14...24, step: 0.5)
-                    .tint(Yueli.accent)
-                Text(String(format: "%.1f", settings.fontSize))
-                    .font(.caption).foregroundStyle(Yueli.secondary).frame(width: 34)
-            }
-            HStack {
-                Text("夜间").font(.subheadline)
-                Spacer()
-                Toggle("", isOn: Binding(
-                    get: { settings.night },
-                    set: { store.readerSettings.night = $0; store.readerSettings.preset = .custom }))
-                    .labelsHidden().tint(Yueli.accent)
-            }
-            HStack {
-                Text("翻页").font(.subheadline)
-                Spacer()
-                Picker("翻页", selection: Binding(
-                    get: { settings.pageMode },
-                    set: { store.readerSettings.pageMode = $0 })) {
-                    Text("平移").tag(0)
-                    Text("无动画").tag(1)
-                    Text("上下滚动").tag(2)
-                }
-                .pickerStyle(.segmented).frame(width: 220)
-            }
-            if hasImages {
-                Text("本章含图片，自动用上下滚动呈现，图片点按可放大。")
-                    .font(.caption).foregroundStyle(Yueli.secondary)
-            }
-            Spacer()
-        }
-        .padding(20)
-        .presentationDetents([.medium])
-        .presentationDragIndicator(.visible)
-    }
+    // MARK: 目录 / 书签 / 更多（与在线阅读共用）
 
     private var chapterSheet: some View {
-        NavigationStack {
-            List(record.chapters) { item in
-                Button {
-                    showChapters = false
-                    loadChapter(item.index, restorePage: false)
-                } label: {
-                    HStack {
-                        Text(item.title).lineLimit(1)
-                            .foregroundStyle(item.index == chapterIndex ? Yueli.accent : Yueli.ink)
-                        Spacer()
-                        if item.index == chapterIndex {
-                            Image(systemName: "checkmark").foregroundStyle(Yueli.accent)
-                        }
-                    }
+        ReaderTOCSheet(
+            titles: record.chapters.map(\.title), currentIndex: chapterIndex,
+            inkColor: inkColor, secondaryColor: secondaryColor,
+            bookmarks: $bookmarks, bookmarkBookId: book.id,
+            onPickBookmark: { mark in
+                showChapters = false
+                if mark.chapterIndex != chapterIndex {
+                    loadChapter(mark.chapterIndex, restorePage: false)
                 }
-            }
-            .navigationTitle("目录")
-            .navigationBarTitleDisplayMode(.inline)
+                pageIndex = min(mark.pageIndex, max(pages.count - 1, 0))
+                if useScrollMode {
+                    pendingScrollBlock = scrollBlock(forPage: pageIndex)
+                }
+                saveProgress()
+            }) { i in
+            showChapters = false
+            if i != chapterIndex { loadChapter(i, restorePage: false) }
         }
-        .presentationDetents([.medium, .large])
+    }
+
+    private var bookmarksSheet: some View {
+        ReaderBookmarksSheet(
+            bookId: book.id, bookmarks: $bookmarks,
+            isCurrentBookmarked: isBookmarked,
+            onToggleCurrent: { toggleBookmark() }) { mark in
+            showBookmarks = false
+            if mark.chapterIndex != chapterIndex {
+                loadChapter(mark.chapterIndex, restorePage: false)
+            }
+            pageIndex = min(mark.pageIndex, max(pages.count - 1, 0))
+            if useScrollMode {
+                pendingScrollBlock = scrollBlock(forPage: pageIndex)
+            }
+            saveProgress()
+        }
     }
 
     // MARK: 加载 / 分页 / 进度
 
-    private func loadChapter(_ index: Int, restorePage: Bool) {
+    private func loadChapter(_ index: Int, restorePage: Bool,
+                             toLastPage: Bool = false,
+                             restorePageIndex: Int? = nil) {
         guard record.chapters.indices.contains(index) else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
         chapterIndex = index
+        isLoadingChapter = true
         let item = record.chapters[index]
-        guard let text = LocalLibrary.chapterText(record: record, chapter: item) else {
-            loadError = "章节文件缺失，本地文件可能已被删除，请重新导入。"
-            rawBody = ""
-            blocks = []
-            pages = []
-            return
+        let record = self.record
+        let settingsSnapshot = settings
+        let width = viewport.width - settings.horizontalMargin * 2
+        let height = viewport.height - ReaderV18.topInset - ReaderV18.bottomInset - settings.topMargin - settings.bottomMargin - 28
+        // 读文件/解析/分页全在后台：整本一章的大 TXT/EPUB
+        // 不再同步堵主线程点开就卡死。
+        Task.detached(priority: .userInitiated) {
+            let text = LocalLibrary.chapterText(record: record, chapter: item)
+            let parsed = text.map { Self.parseBlocks($0) } ?? []
+            let paras = (text ?? "").components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && !$0.hasPrefix(localImageMarkerPrefix) }
+                .map { ReaderTextStyling.displayParagraph($0, settings: settingsSnapshot, bookId: book.id) }
+            let paged = width > 0 ? ReaderPaginator.paginate(
+                paragraphs: paras, bubbleCounts: [:], endSections: [],
+                width: width, height: height,
+                settings: settingsSnapshot,
+                firstPageExtraHeight: settingsSnapshot.showChapterTitle
+                    ? ReaderV18.chapterHeaderExtra : 0) : []
+            await MainActor.run {
+                guard generation == loadGeneration else { return }
+                isLoadingChapter = false
+                guard let text else {
+                    loadError = "章节文件缺失，本地文件可能已被删除，请重新导入。"
+                    rawBody = ""
+                    blocks = []
+                    pages = []
+                    return
+                }
+                loadError = nil
+                rawBody = text
+                blocks = parsed
+                pages = paged
+                if toLastPage {
+                    pageIndex = max(pages.count - 1, 0)
+                } else if let restorePageIndex {
+                    pageIndex = min(restorePageIndex, max(pages.count - 1, 0))
+                } else if restorePage,
+                   let saved = store.shelf.first(where: { $0.id == book.id })?.progress,
+                   saved.chapterIndex == index {
+                    pageIndex = min(saved.pageIndex, max(pages.count - 1, 0))
+                } else {
+                    pageIndex = 0
+                }
+                if useScrollMode {
+                    pendingScrollBlock = scrollBlock(forPage: pageIndex)
+                }
+                saveProgress()
+            }
         }
-        loadError = nil
-        rawBody = text
-        blocks = Self.parseBlocks(text)
-        repaginate(keepPage: false)
-        if restorePage,
-           let saved = store.shelf.first(where: { $0.id == book.id })?.progress,
-           saved.chapterIndex == index {
-            pageIndex = min(saved.pageIndex, max(pages.count - 1, 0))
-        } else {
-            pageIndex = 0
-        }
-        saveProgress()
     }
 
     private static func parseBlocks(_ body: String) -> [LocalReaderBlock] {
@@ -2201,33 +2619,50 @@ struct LocalTextReaderView: View {
         return blocks
     }
 
-    private func repaginate(keepPage: Bool) {
-        guard viewport.width > 0, !rawBody.isEmpty, !hasImages else { return }
+    private func repaginate(keepPage: Bool) async {
+        guard viewport.width > 0, !rawBody.isEmpty else { return }
+        paginateGeneration += 1
+        let generation = paginateGeneration
         let width = viewport.width - settings.horizontalMargin * 2
-        let height = viewport.height - 24 - 18 - 28
-        // 复用阅读页分页器（本地书无段评气泡/章末卡，传空），页块拼回纯文本页。
-        pages = ReaderPaginator.paginate(
-            paragraphs: paragraphs, bubbleCounts: [:], endSections: [],
-            width: width, height: height,
-            settings: settings, firstPageExtraHeight: 44)
-            .map { page in page.map(\.text).joined(separator: "\n\n") }
+        let height = viewport.height - ReaderV18.topInset - ReaderV18.bottomInset - settings.topMargin - settings.bottomMargin - 28
+        let raw = rawBody
+        let settingsSnapshot = settings
+        let paged = await Task.detached(priority: .userInitiated) {
+            let paras = raw.components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && !$0.hasPrefix(localImageMarkerPrefix) }
+                .map { ReaderTextStyling.displayParagraph($0, settings: settingsSnapshot, bookId: book.id) }
+            return ReaderPaginator.paginate(
+                paragraphs: paras, bubbleCounts: [:], endSections: [],
+                width: width, height: height,
+                settings: settingsSnapshot,
+                firstPageExtraHeight: settingsSnapshot.showChapterTitle
+                    ? ReaderV18.chapterHeaderExtra : 0)
+        }.value
+        guard generation == paginateGeneration else { return }
+        pages = paged
         if keepPage {
             pageIndex = min(pageIndex, max(pages.count - 1, 0))
         }
     }
 
     private func turnPage(_ delta: Int) {
+        turnDirection = delta >= 0 ? 1 : -1
+        if useScrollMode {
+            // 滚动模式无页概念：进度胶囊的上下钮切章。
+            loadChapter(chapterIndex + delta, restorePage: false)
+            return
+        }
         let next = pageIndex + delta
         if next < 0 {
             if chapterIndex > 0 {
-                loadChapter(chapterIndex - 1, restorePage: false)
-                pageIndex = max(pages.count - 1, 0)
-                saveProgress()
+                loadChapter(chapterIndex - 1, restorePage: false,
+                            toLastPage: true)
             }
         } else if next >= pages.count {
             loadChapter(chapterIndex + 1, restorePage: false)
         } else {
-            withAnimation(settings.pageMode == 1 ? nil : .easeOut(duration: 0.22)) {
+            withAnimation(ReaderPageTurn.animation(mode: settings.pageMode)) {
                 pageIndex = next
             }
             pagesTurned += 1
@@ -2240,7 +2675,7 @@ struct LocalTextReaderView: View {
         store.recordProgress(book: book, progress: ReadingProgress(
             chapterIndex: chapterIndex,
             chapterTitle: chapter.title,
-            pageIndex: useScrollMode ? 0 : pageIndex,
+            pageIndex: pageIndex,
             totalChapters: record.chapters.count,
             lastReadAt: Date()))
     }

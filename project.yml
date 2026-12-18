@@ -3,18 +3,25 @@ options:
   bundleIdPrefix: com.moyue
   deploymentTarget:
     iOS: "16.0"
+packages:
+  SwiftSoup:
+    path: Vendor/SwiftSoup
 targets:
   Fuye:
     type: application
     platform: iOS
     sources:
       - Fuye
+    dependencies:
+      - package: SwiftSoup
+        product: SwiftSoup
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.moyue.app
         INFOPLIST_FILE: Fuye/Info.plist
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "0.1.10"
-        CURRENT_PROJECT_VERSION: "11"
+        MARKETING_VERSION: "0.1.31"
+        CURRENT_PROJECT_VERSION: "32"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # 注意：本地 xtool 打包后需把 SwiftUICore/_AVKit_SwiftUI 的 LC_LOAD_DYLIB 改弱链接（iOS 16 无此框架）；Xcode 按部署目标自动处理。

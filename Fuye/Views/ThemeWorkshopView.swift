@@ -26,17 +26,32 @@ struct ThemeWorkshopView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 previewCard
-                sectionTitle("预设主题")
-                packGrid(ThemePack.presets)
+                // 自制入口放最前：新建一套自己的图标/配色/纸纹存主题包。
+                Button {
+                    var fresh = themeStore.current
+                    fresh.id = UUID().uuidString
+                    fresh.isPreset = false
+                    fresh.name = "我的主题"
+                    draft = fresh
+                    statusMessage = "已新建草稿：在下方改图标/配色/纸纹，保存即成主题包"
+                } label: {
+                    Label("自制新主题", systemImage: "paintbrush.pointed.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(maxWidth: .infinity).padding(.vertical, 13)
+                }
+                .systemGlassButton(prominent: true)
+                .tint(pack.accent)
+                sectionTitle("自制主题（图标 / 配色 / 纸纹）")
+                editorCard
                 sectionTitle("我的主题")
                 if themeStore.customPacks.isEmpty {
-                    Text("还没有自定义主题：在下方编辑区改一套保存，或导入 JSON。")
+                    Text("还没有自定义主题：在上方编辑区改一套保存，或导入 JSON。")
                         .font(.subheadline).foregroundStyle(pack.secondary)
                 } else {
                     packGrid(themeStore.customPacks)
                 }
-                sectionTitle("编辑主题")
-                editorCard
+                sectionTitle("预设主题")
+                packGrid(ThemePack.presets)
                 sectionTitle("导入 / 导出")
                 importExportCard
                 if let statusMessage {
@@ -51,9 +66,11 @@ struct ThemeWorkshopView: View {
         .background(ThemePaperBackground(pack: pack))
         .navigationTitle("主题工坊")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(pack.background, for: .navigationBar)
-        .toolbarColorScheme(pack.isDark ? .dark : .light, for: .navigationBar)
-        .preferredColorScheme(pack.isDark ? .dark : .light)
+        .toolbarBackground(Yueli.background, for: .navigationBar)
+        // 系统预设跟随系统深浅色（nil），其它包按包的深/浅走。
+        .toolbarColorScheme(pack.isSystemPreset ? nil : (pack.isDark ? .dark : .light),
+                            for: .navigationBar)
+        .preferredColorScheme(pack.isSystemPreset ? nil : (pack.isDark ? .dark : .light))
         .onAppear { draft = themeStore.current }
         .alert(alertTitle, isPresented: Binding(
             get: { activeAlert != nil },
@@ -105,10 +122,12 @@ struct ThemeWorkshopView: View {
                 Spacer()
             }
             HStack(spacing: 22) {
-                ForEach(["house", "books.vertical", "safari", "person"], id: \.self) { icon in
-                    Image(systemName: draft.iconStyle.symbol(icon))
+                ForEach([("home", "house"), ("shelf", "books.vertical"),
+                         ("discover", "safari"), ("mine", "person")],
+                        id: \.0) { slot, fallback in
+                    Image(systemName: draft.iconSymbol(slot: slot, fallback: fallback))
                         .font(.system(size: 19, weight: draft.iconStyle.weight))
-                        .foregroundStyle(icon == "house" ? draft.accent : draft.secondary)
+                        .foregroundStyle(slot == "home" ? draft.accent : draft.secondary)
                 }
                 Spacer()
                 Text("圆角 \(Int(draft.cornerRadius)) · \(draft.paperTexture.label) · \(draft.iconStyle.label)")
@@ -289,6 +308,7 @@ struct ThemeWorkshopView: View {
                     .pickerStyle(.segmented)
                     .frame(width: 232)
                 }
+                iconDesignRows
                 HStack {
                     Text("深色主题").font(.subheadline).foregroundStyle(pack.ink)
                     Spacer()
@@ -503,6 +523,62 @@ struct ThemeWorkshopView: View {
             Button("知道了", role: .cancel) {}
         case nil:
             Button("好", role: .cancel) {}
+        }
+    }
+}
+
+
+// MARK: - 自制图标选择
+extension ThemeWorkshopView {
+    private var iconSlots: [(slot: String, title: String, fallback: String,
+                             choices: [String])] {
+        [("home", "首页图标", "house",
+          ["house", "moon", "sun.max", "sparkles", "leaf", "flame", "star", "heart"]),
+         ("shelf", "藏书图标", "books.vertical",
+          ["books.vertical", "book", "book.closed", "bookmark", "archivebox", "tray.full", "rectangle.stack", "text.book.closed"]),
+         ("discover", "发现图标", "safari",
+          ["safari", "compass", "globe", "map", "binoculars", "eye", "wand.and.stars", "paperplane"]),
+         ("mine", "我的图标", "person",
+          ["person", "person.crop.circle", "face.smiling", "crown", "gearshape", "slider.horizontal.3", "person.badge.key", "heart.circle"])]
+    }
+
+    @ViewBuilder
+    var iconDesignRows: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("自制图标（点选替换，保存随主题包整套生效）")
+                .font(.subheadline.weight(.semibold)).foregroundStyle(pack.ink)
+            ForEach(iconSlots, id: \.slot) { item in
+                HStack(spacing: 10) {
+                    Text(item.title).font(.caption).foregroundStyle(pack.secondary)
+                        .frame(width: 58, alignment: .leading)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(item.choices, id: \.self) { symbol in
+                                let selected = (draft.customIcons[item.slot]
+                                    ?? item.fallback) == symbol
+                                Button {
+                                    draft.customIcons[item.slot] = symbol
+                                } label: {
+                                    Image(systemName: draft.iconStyle.symbol(symbol))
+                                        .font(.system(size: 17,
+                                                      weight: draft.iconStyle.weight))
+                                        .frame(width: 38, height: 38)
+                                        .background(RoundedRectangle(
+                                            cornerRadius: 11, style: .continuous)
+                                            .fill(selected ? pack.accent.opacity(0.18)
+                                                  : pack.paper))
+                                        .overlay(RoundedRectangle(
+                                            cornerRadius: 11, style: .continuous)
+                                            .stroke(selected ? pack.accent : pack.border,
+                                                    lineWidth: selected ? 1.6 : 0.8))
+                                        .foregroundStyle(selected ? pack.accent : pack.ink)
+                                }.buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
         }
     }
 }

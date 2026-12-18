@@ -1,9 +1,9 @@
 import Foundation
 
 /// 书源引擎协议（自研接口，借鉴聚合引擎的动作划分思路，不含第三方代码）。
-/// 实现分两层：
-/// 1. LegadoJvmEngineAdapter —— 接入 LegadoCoreEngine.xcframework（JVM/Rhino），兼容优先；
-/// 2. 未接入 xcframework 时抛 EngineError.unavailable，UI 如实提示，不假装可用。
+/// 当前实现：SwiftSuiteEngineAdapter —— Swift 书源引擎套件
+/// （Fuye/Engine/Suite，BookSourceFetcher 真跑书源规则）。
+/// LegadoJvmEngineAdapter（JVM xcframework）保留未启用。
 protocol SourceEngine {
     func search(source: BookSource, keyword: String, page: Int) async throws -> [Book]
     func discoverCategories(source: BookSource) async throws -> [DiscoverCategory]
@@ -11,6 +11,16 @@ protocol SourceEngine {
     func bookInfo(source: BookSource, book: Book) async throws -> Book
     func toc(source: BookSource, book: Book) async throws -> [Chapter]
     func content(source: BookSource, book: Book, chapter: Chapter) async throws -> String
+
+    /// 视频集正文：流地址多带时效签名，不能走章节缓存复用旧地址；
+    /// 内容脚本 java.openVideoPlayer/startBrowser 的交接也只在此模式捕获。
+    func content(source: BookSource, book: Book, chapter: Chapter,
+                 isVideoEpisode: Bool) async throws -> String
+
+    /// 播放流时要带的请求头（书源 header + cookie）：CDN 查 Referer/UA，
+    /// 裸 AVPlayer(url:) 不带头会被拒、黑屏播不了。
+    func playbackHeaders(source: BookSource, streamUrl: URL,
+                         referer: String) async -> [String: String]
 
     /// 章节评论：段评（段落序号 + 真实计数 + 条目）/ 本章说 / 作者说 / 热评。
     ///
@@ -21,6 +31,15 @@ protocol SourceEngine {
     /// - 书源无评论规则、解析不出、或引擎未接入时返回 ChapterComments.empty，
     ///   不抛错——评论缺失不能挡正文阅读。实现方应吞掉评论侧错误并返回空。
     func chapterComments(source: BookSource, book: Book, chapter: Chapter) async throws -> ChapterComments
+
+    /// 单段段评条目：点开气泡时按书源动作/链接加载真实条目；
+    /// 加载不到返回原段（entries 为空），UI 不开面板、不留占位。
+    func paragraphComments(
+        source: BookSource, book: Book, chapter: Chapter,
+        paragraph: ParagraphComments) async throws -> ParagraphComments
+
+    /// 预取章节正文进缓存（翻到时秒开）；失败静默，不挡阅读。
+    func prefetchContent(source: BookSource, book: Book, chapter: Chapter)
 }
 
 extension SourceEngine {
@@ -28,6 +47,22 @@ extension SourceEngine {
     func chapterComments(source: BookSource, book: Book, chapter: Chapter) async throws -> ChapterComments {
         .empty
     }
+
+    func paragraphComments(
+        source: BookSource, book: Book, chapter: Chapter,
+        paragraph: ParagraphComments) async throws -> ParagraphComments {
+        paragraph
+    }
+
+    func prefetchContent(source: BookSource, book: Book, chapter: Chapter) {}
+
+    func content(source: BookSource, book: Book, chapter: Chapter,
+                 isVideoEpisode: Bool) async throws -> String {
+        try await content(source: source, book: book, chapter: chapter)
+    }
+
+    func playbackHeaders(source: BookSource, streamUrl: URL,
+                         referer: String) async -> [String: String] { [:] }
 }
 
 enum EngineError: LocalizedError {

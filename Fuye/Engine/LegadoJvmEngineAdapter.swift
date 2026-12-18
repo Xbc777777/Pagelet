@@ -58,16 +58,16 @@ final class LegadoJvmEngineAdapter: SourceEngine {
         guard let bookUrl = str(raw, "bookUrl"),
               let title = str(raw, "name", "bookName") else { return nil }
         return Book(
-            title: title,
-            author: str(raw, "author") ?? "",
+            title: title.strippedHTMLText,
+            author: (str(raw, "author") ?? "").strippedHTMLText,
             coverUrl: str(raw, "coverUrl"),
-            intro: str(raw, "intro") ?? "",
+            intro: (str(raw, "intro") ?? "").strippedHTMLText,
             bookUrl: bookUrl,
             sourceUrl: source.bookSourceUrl,
             sourceName: source.bookSourceName,
-            latestChapter: str(raw, "latestChapterTitle", "lastChapter", "latestChapter"),
+            latestChapter: str(raw, "latestChapterTitle", "lastChapter", "latestChapter")?.strippedHTMLText,
             updateTime: str(raw, "updateTime", "lastUpdateTime"),
-            kind: str(raw, "kind"),
+            kind: str(raw, "kind")?.strippedHTMLText,
             wordCount: str(raw, "wordCount"),
             mediaType: source.mediaType)
     }

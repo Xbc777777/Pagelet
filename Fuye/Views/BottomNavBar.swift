@@ -1,13 +1,12 @@
 import SwiftUI
 
-/// 底部导航（2026-12-17 推倒重做，v0.1.7 玻璃/流畅修复）
+/// 底部导航低版本兜底（iOS 16–25 自绘毛玻璃；iOS 26+ 走 RootView 原生 TabView）
 ///
-/// 一条原生液态玻璃胶囊 + 右侧独立玻璃搜索钮：
-/// - iOS 26+：`glassEffect(.clear.interactive())` 系统真液态玻璃。
-///   用 clear 而非 regular：奶油白底上 regular 发白看不出玻璃，
-///   clear 更透、背景折射/边缘高光可见；
-/// - iOS 16–25：ultraThinMaterial 毛玻璃兜底（`yueliGlass` 双轨）。
-/// 选中指示器是 accent tint 玻璃（半透），不再实心绿盖住折射。
+/// 左侧四页胶囊 + 右侧独立搜索钮，两者固定间距 14 明确断开，
+/// 搜索钮不进胶囊、不随收拢移位。整体放大一档：
+/// 胶囊高 74→82、图标 20→23、字号 11→12.5、搜索钮 62→72。
+/// 格宽按可用宽度现算（扣搜索钮与间距后四等分），不再固定 72×4
+/// 溢出屏宽把间距挤没、看起来与搜索钮连成一条。
 ///
 /// 流畅：指示器是单个偏移视图（无 matchedGeometryEffect），
 /// 拖动时偏移直跟手指、无隐式 spring 动画；dragIndex 只在跨格时更新，
@@ -29,35 +28,42 @@ struct BottomNavBar: View {
     /// 拖动中指示器左缘偏移（跟手）；nil 表示按 tab 落定。
     @State private var dragOffset: CGFloat? = nil
 
-    private let itemWidth: CGFloat = 72
-    private let barHeight: CGFloat = 64
-    private let searchSize: CGFloat = 62
+    private let barHeight: CGFloat = 72
+    private let searchSize: CGFloat = 72
+    private let gap: CGFloat = 14
     private let hPad: CGFloat = 5
+    private let collapsedItemWidth: CGFloat = 72
 
-    private var shownIndex: Int { dragIndex ?? tab.rawValue }
-    private var indicatorOffset: CGFloat {
-        dragOffset ?? CGFloat(tab.rawValue) * itemWidth
-    }
+    /// 胶囊内四页下标（搜索不在胶囊内，tab=.search 时钳到最后一页防越界）。
+    private var currentIndex: Int { min(max(tab.rawValue, 0), 3) }
+    private var shownIndex: Int { dragIndex ?? currentIndex }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 0) {
-            capsule
-            Spacer(minLength: 12)
-            searchButton
+        GeometryReader { geo in
+            // 格宽 =（可用宽 - 搜索钮 - 断开间距 - 胶囊内边距）/ 4，
+            // 保证胶囊与搜索钮之间永远留得出 gap，不被挤压连体。
+            let itemWidth = max((geo.size.width - searchSize - gap - hPad * 2) / 4, 48)
+            HStack(alignment: .center, spacing: gap) {
+                capsule(itemWidth: itemWidth)
+                Spacer(minLength: 0)
+                searchButton
+            }
+            .frame(width: geo.size.width, height: barHeight + 10)
         }
-        .frame(maxWidth: .infinity)
+        .frame(height: barHeight + 10)
         .animation(.spring(response: 0.42, dampingFraction: 0.78), value: collapsed)
     }
 
     // MARK: - 胶囊
 
-    private var capsule: some View {
+    private func capsule(itemWidth: CGFloat) -> some View {
         ZStack(alignment: .leading) {
-            indicator
+            indicator(itemWidth: itemWidth)
             HStack(spacing: 0) {
                 if collapsed {
-                    itemView(Array(AppTab.allCases.prefix(4))[tab.rawValue], selected: true, lens: false)
-                        .frame(width: 64, height: barHeight)
+                    itemView(Array(AppTab.allCases.prefix(4))[currentIndex],
+                             selected: true, lens: false)
+                        .frame(width: collapsedItemWidth, height: barHeight)
                 } else {
                     ForEach(Array(AppTab.allCases.prefix(4)), id: \.self) { item in
                         itemView(item,
@@ -72,27 +78,29 @@ struct BottomNavBar: View {
         .frame(height: barHeight + 10)
         .yueliGlass(.capsule, interactive: true, clear: true)
         .contentShape(Capsule())
-        .gesture(slideGesture)
+        .gesture(slideGesture(itemWidth: itemWidth))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("底部导航")
     }
 
-    /// 选中指示器：accent tint 玻璃胶囊，半透透出背景折射。
-    private var indicator: some View {
+    /// 选中指示器：主题强调色 tint 玻璃胶囊，半透透出背景折射。
+    private func indicator(itemWidth: CGFloat) -> some View {
         Color.clear
-            .frame(width: collapsed ? 64 : itemWidth, height: barHeight)
+            .frame(width: collapsed ? collapsedItemWidth : itemWidth,
+                   height: barHeight)
             .yueliGlass(.capsule, tint: Yueli.accent.opacity(0.55), interactive: true)
-            .offset(x: collapsed ? 0 : indicatorOffset)
+            .offset(x: collapsed ? 0
+                    : (dragOffset ?? CGFloat(currentIndex) * itemWidth))
             .allowsHitTesting(false)
     }
 
     private func itemView(_ item: AppTab, selected: Bool, lens: Bool) -> some View {
         VStack(spacing: 3) {
             Image(systemName: item.icon)
-                .font(.system(size: 20, weight: .semibold))
+                .font(.system(size: 23, weight: .semibold))
             if !collapsed {
                 Text(item.title)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 12.5, weight: .semibold))
             }
         }
         .foregroundStyle(selected ? Yueli.accent : Yueli.secondary)
@@ -103,15 +111,20 @@ struct BottomNavBar: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    // MARK: - 搜索钮（不收拢、不移位）
+    // MARK: - 搜索钮（与胶囊断开、不收拢、不移位）
 
     private var searchButton: some View {
         Button { onSearch() } label: {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 21, weight: .semibold))
-                .foregroundStyle(Yueli.ink)
-                .frame(width: searchSize, height: searchSize)
-                .yueliGlass(.circle, interactive: true, clear: true)
+            VStack(spacing: 2) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 24, weight: .semibold))
+                Text("搜索")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .foregroundStyle(Yueli.ink)
+            .frame(width: searchSize, height: searchSize)
+            .yueliGlass(.circle, interactive: true, clear: true)
+            .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("搜索")
@@ -119,17 +132,16 @@ struct BottomNavBar: View {
 
     // MARK: - 按住滑动切换
 
-    private var slideGesture: some Gesture {
+    private func slideGesture(itemWidth: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
                 guard !collapsed else { return }
                 // 指示器左缘直跟手指（钳制在胶囊内），无动画叠加。
-                let maxOffset = CGFloat(Array(AppTab.allCases.prefix(4)).count - 1) * itemWidth
+                let maxOffset = CGFloat(3) * itemWidth
                 let x = value.location.x - hPad - itemWidth / 2
                 dragOffset = min(max(x, 0), maxOffset)
                 // 页签只在跨格时更新，避免每帧重绘整栏。
-                let idx = min(max(Int((value.location.x - hPad) / itemWidth), 0),
-                              Array(AppTab.allCases.prefix(4)).count - 1)
+                let idx = min(max(Int((value.location.x - hPad) / itemWidth), 0), 3)
                 if idx != dragIndex { dragIndex = idx }
             }
             .onEnded { _ in
